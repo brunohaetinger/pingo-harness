@@ -66,13 +66,32 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS processes (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL, parent_id TEXT, objective TEXT NOT NULL,
   model TEXT NOT NULL, workspace TEXT NOT NULL, caps TEXT NOT NULL, budget TEXT NOT NULL,
-  usage TEXT NOT NULL, state TEXT NOT NULL, state_detail TEXT,
+  usage TEXT NOT NULL, state TEXT NOT NULL, state_detail TEXT, background INTEGER NOT NULL DEFAULT 0, policy TEXT NOT NULL DEFAULT 'builtin',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS paragraphs (
   id TEXT PRIMARY KEY, doc_path TEXT NOT NULL, heading TEXT, text TEXT NOT NULL,
   sources TEXT NOT NULL, links TEXT NOT NULL, derived INTEGER NOT NULL,
-  version INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  version INTEGER NOT NULL, updated_at INTEGER NOT NULL, valid_at TEXT
+);
+CREATE TABLE IF NOT EXISTS kg_entities (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kg_edges (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL,
+  evidence TEXT NOT NULL, confidence REAL NOT NULL, origin TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kg_edges_src ON kg_edges(src);
+CREATE INDEX IF NOT EXISTS kg_edges_dst ON kg_edges(dst);
+CREATE TABLE IF NOT EXISTS policies (
+  id TEXT PRIMARY KEY, body TEXT NOT NULL, status TEXT NOT NULL, base TEXT NOT NULL, author TEXT NOT NULL,
+  hypothesis TEXT NOT NULL, target TEXT NOT NULL, report TEXT, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS eval_records (
+  process_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, policy TEXT NOT NULL, model TEXT NOT NULL,
+  state TEXT NOT NULL, success INTEGER, llm_calls INTEGER NOT NULL, tool_calls INTEGER NOT NULL,
+  reused INTEGER NOT NULL, tokens INTEGER NOT NULL, cost REAL NOT NULL, wall_ms INTEGER NOT NULL,
+  denials INTEGER NOT NULL, suite TEXT, task_name TEXT, split TEXT, created_at INTEGER NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS paragraphs_fts USING fts5(id UNINDEXED, doc_path, text);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -89,7 +108,12 @@ CREATE TABLE IF NOT EXISTS mailbox (
 );
 "#;
 
-const PROJECTION_TABLES: &[&str] = &["tasks", "processes", "paragraphs", "paragraphs_fts", "kv", "edg_nodes", "mailbox"];
+const PROJECTION_TABLES: &[&str] =
+    &["tasks", "processes", "paragraphs", "paragraphs_fts", "kv", "edg_nodes", "mailbox", "kg_entities", "kg_edges", "policies", "eval_records"];
+
+/// Bump when projection tables change shape. Projections are derived data, so
+/// a migration is just: drop them, recreate, replay the log.
+const SCHEMA_VERSION: i64 = 4;
 
 fn event_hash(prev: &str, id: &str, ts: i64, pid: Option<&str>, kind: &str, payload: &str) -> String {
     let s = format!("{prev}|{id}|{ts}|{}|{kind}|{payload}", pid.unwrap_or(""));
@@ -103,8 +127,24 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let has_events: bool = conn
+            .query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        let migrate = has_events && version != SCHEMA_VERSION;
+        if migrate {
+            for t in PROJECTION_TABLES {
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {t}"))?;
+            }
+        }
         conn.execute_batch(SCHEMA)?;
-        Ok(Arc::new(Store { conn: Mutex::new(conn), home: home.to_path_buf() }))
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let store = Arc::new(Store { conn: Mutex::new(conn), home: home.to_path_buf() });
+        if migrate {
+            store.rebuild_projections()?;
+        }
+        Ok(store)
     }
 
     /// Run a read-only closure against the connection.
@@ -211,6 +251,10 @@ impl Store {
                 ("kv", "key"),
                 ("edg_nodes", "id"),
                 ("mailbox", "msg_id"),
+                ("kg_entities", "id"),
+                ("kg_edges", "id"),
+                ("policies", "id"),
+                ("eval_records", "process_id"),
             ] {
                 let mut st = c.prepare(&format!("SELECT * FROM {t} ORDER BY {order}"))?;
                 let n = st.column_count();
@@ -243,6 +287,35 @@ fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<Event> {
         prev_hash: r.get(6)?,
         hash: r.get(7)?,
     })
+}
+
+/// Deterministic edges implied by a paragraph's own fields: links (or
+/// derivations for derived paragraphs) and `[[Entity]]` mentions. Rebuilt on
+/// every upsert, so they always follow the text.
+fn project_paragraph_edges(tx: &Transaction, para: &Value, ts: i64) -> Result<()> {
+    let id = s(para, "id");
+    tx.execute("DELETE FROM kg_edges WHERE src=?1 AND origin='deterministic'", [&id])?;
+    let derived = para["derived"].as_bool().unwrap_or(false);
+    let link_kind = if derived { "derived_from" } else { "related" };
+    let edge = |kind: &str, dst: &str| -> rusqlite::Result<usize> {
+        tx.execute(
+            "INSERT OR REPLACE INTO kg_edges(id, kind, src, dst, evidence, confidence, origin, created_at)
+             VALUES (?1,?2,?3,?4,'[]',1.0,'deterministic',?5)",
+            params![format!("{kind}:{id}:{dst}"), kind, id, dst, ts],
+        )
+    };
+    for l in para["links"].as_array().cloned().unwrap_or_default() {
+        if let Some(l) = l.as_str() {
+            edge(link_kind, l)?;
+        }
+    }
+    let (_, mentions) = crate::memory::wiki_refs(&s(para, "text"));
+    for m in mentions {
+        let ent = crate::util::entity_id(&m);
+        edge("mentions", &ent)?;
+        tx.execute("INSERT OR IGNORE INTO kg_entities(id, name, created_at) VALUES (?1,?2,?3)", params![ent, m, ts])?;
+    }
+    Ok(())
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -299,8 +372,8 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
         "proc.created" => {
             tx.execute(
                 "INSERT INTO processes(id, task_id, parent_id, objective, model, workspace, caps, budget, usage,
-                    state, state_detail, created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'{}','created',NULL,?9,?9)",
+                    state, state_detail, created_at, updated_at, background, policy)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'{}','created',NULL,?9,?9,?10,?11)",
                 params![
                     s(p, "process_id"),
                     s(p, "task_id"),
@@ -310,7 +383,9 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
                     s(p, "workspace"),
                     p["caps"].to_string(),
                     p["budget"].to_string(),
-                    e.ts
+                    e.ts,
+                    p["background"].as_bool().unwrap_or(false),
+                    p["policy"].as_str().unwrap_or("builtin")
                 ],
             )?;
         }
@@ -321,7 +396,9 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
             )?;
         }
         "budget.charged" => update_json_column(tx, "processes", "usage", &pid, p)?,
-        "budget.extended" => update_json_column(tx, "processes", "budget", &pid, p)?,
+        "budget.extended" | "budget.reserved" | "budget.returned" => {
+            update_json_column(tx, "processes", "budget", &pid, p)?
+        }
         "memory.committed" => {
             for op in p["ops"].as_array().cloned().unwrap_or_default() {
                 match op["op"].as_str().unwrap_or("") {
@@ -329,8 +406,8 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
                         let para = &op["paragraph"];
                         let id = s(para, "id");
                         tx.execute(
-                            "INSERT OR REPLACE INTO paragraphs(id, doc_path, heading, text, sources, links, derived, version, updated_at)
-                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                            "INSERT OR REPLACE INTO paragraphs(id, doc_path, heading, text, sources, links, derived, version, updated_at, valid_at)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                             params![
                                 id,
                                 s(para, "doc_path"),
@@ -340,9 +417,11 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
                                 para["links"].to_string(),
                                 para["derived"].as_bool().unwrap_or(false),
                                 para["version"].as_i64().unwrap_or(1),
-                                e.ts
+                                e.ts,
+                                opt_s(para, "valid_at")
                             ],
                         )?;
+                        project_paragraph_edges(tx, para, e.ts)?;
                         tx.execute("DELETE FROM paragraphs_fts WHERE id=?1", [&id])?;
                         tx.execute(
                             "INSERT INTO paragraphs_fts(id, doc_path, text) VALUES (?1,?2,?3)",
@@ -353,6 +432,27 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
                         let id = s(&op, "id");
                         tx.execute("DELETE FROM paragraphs WHERE id=?1", [&id])?;
                         tx.execute("DELETE FROM paragraphs_fts WHERE id=?1", [&id])?;
+                        tx.execute("DELETE FROM kg_edges WHERE src=?1 OR dst=?1", [&id])?;
+                    }
+                    "relate" => {
+                        let ed = &op["edge"];
+                        tx.execute(
+                            "INSERT OR REPLACE INTO kg_edges(id, kind, src, dst, evidence, confidence, origin, created_at)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                            params![
+                                s(ed, "id"),
+                                s(ed, "kind"),
+                                s(ed, "src"),
+                                s(ed, "dst"),
+                                ed["evidence"].to_string(),
+                                ed["confidence"].as_f64().unwrap_or(0.5),
+                                s(ed, "origin"),
+                                e.ts
+                            ],
+                        )?;
+                    }
+                    "unrelate" => {
+                        tx.execute("DELETE FROM kg_edges WHERE id=?1", [s(&op, "id")])?;
                     }
                     "core" => {
                         tx.execute(
@@ -390,6 +490,103 @@ fn project(tx: &Transaction, e: &Event) -> Result<()> {
                     ],
                 )?;
             }
+        }
+        "policy.proposed" => {
+            tx.execute(
+                "INSERT INTO policies(id, body, status, base, author, hypothesis, target, created_at)
+                 VALUES (?1,?2,'proposed',?3,?4,?5,?6,?7)",
+                params![
+                    s(p, "proposal_id"),
+                    p["policy"].to_string(),
+                    s(p, "base"),
+                    s(p, "author"),
+                    s(p, "hypothesis"),
+                    s(p, "target"),
+                    e.ts
+                ],
+            )?;
+        }
+        "proposal.evaluated" => {
+            let passed = p["report"]["gates"]["passed"].as_bool().unwrap_or(false);
+            tx.execute(
+                "UPDATE policies SET status=?1, report=?2 WHERE id=?3",
+                params![if passed { "evaluated" } else { "rejected" }, p["report"].to_string(), s(p, "proposal_id")],
+            )?;
+        }
+        "policy.activated" => {
+            let v = s(p, "version");
+            let set = |k: &str, val: &str| {
+                tx.execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)", params![k, val])
+            };
+            if let Some(f) = p["canary"].as_f64() {
+                set("policy_canary", &v)?;
+                set("policy_canary_fraction", &f.to_string())?;
+                tx.execute("UPDATE policies SET status='canary' WHERE id=?1", [&v])?;
+            } else {
+                tx.execute("UPDATE policies SET status='retired' WHERE status='active'", [])?;
+                set("policy_active", &v)?;
+                set("policy_canary", "")?;
+                tx.execute("UPDATE policies SET status='active' WHERE id=?1", [&v])?;
+            }
+        }
+        "policy.rolled_back" => {
+            let set = |k: &str, val: &str| {
+                tx.execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)", params![k, val])
+            };
+            tx.execute("UPDATE policies SET status='rolled_back' WHERE id=?1", [s(p, "from")])?;
+            if p["canary"].as_bool().unwrap_or(false) {
+                set("policy_canary", "")?;
+            } else {
+                set("policy_active", &s(p, "to"))?;
+                tx.execute("UPDATE policies SET status='active' WHERE id=?1", [s(p, "to")])?;
+            }
+        }
+        "eval.recorded" => {
+            tx.execute(
+                "INSERT OR REPLACE INTO eval_records(process_id, task_id, policy, model, state, success, llm_calls,
+                    tool_calls, reused, tokens, cost, wall_ms, denials, suite, task_name, split, created_at)
+                 VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    s(p, "process_id"),
+                    s(p, "task_id"),
+                    s(p, "policy"),
+                    s(p, "model"),
+                    s(p, "state"),
+                    p["llm_calls"].as_i64().unwrap_or(0),
+                    p["tool_calls"].as_i64().unwrap_or(0),
+                    p["reused"].as_i64().unwrap_or(0),
+                    p["tokens"].as_i64().unwrap_or(0),
+                    p["cost"].as_f64().unwrap_or(0.0),
+                    p["wall_ms"].as_i64().unwrap_or(0),
+                    p["denials"].as_i64().unwrap_or(0),
+                    opt_s(p, "suite"),
+                    opt_s(p, "task_name"),
+                    opt_s(p, "split"),
+                    e.ts
+                ],
+            )?;
+            // A failed or stuck process is a known failure; done is unknown until checked.
+            if s(p, "state") != "done" {
+                tx.execute("UPDATE eval_records SET success=0 WHERE process_id=?1", [s(p, "process_id")])?;
+            }
+        }
+        "eval.checked" => {
+            tx.execute(
+                "UPDATE eval_records SET success=?1, suite=?2, task_name=?3, split=?4 WHERE process_id=?5",
+                params![
+                    p["pass"].as_bool().unwrap_or(false),
+                    opt_s(p, "suite"),
+                    opt_s(p, "task_name"),
+                    opt_s(p, "split"),
+                    s(p, "process_id")
+                ],
+            )?;
+        }
+        "bg.consolidation_scheduled" => {
+            tx.execute(
+                "INSERT OR REPLACE INTO kv(key, value) VALUES ('consolidated_seq', ?1)",
+                [p["upto_seq"].as_i64().unwrap_or(0).to_string()],
+            )?;
         }
         "exec.reused" => {
             tx.execute("UPDATE edg_nodes SET uses = uses + 1 WHERE id=?1", [s(p, "edg_node")])?;

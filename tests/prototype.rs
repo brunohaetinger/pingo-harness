@@ -36,6 +36,8 @@ fn spec(objective: &str, ws: &Path) -> ProcSpec {
         caps: default_caps(),
         budget: Budget::default(),
         parent: None,
+            background: false,
+            policy: None,
     }
 }
 

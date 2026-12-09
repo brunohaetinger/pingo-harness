@@ -1,6 +1,6 @@
 # Deliverable G — Protótipo
 
-Implementação mínima dos milestones M1–M5 (doc F) em Rust, ~2,9k linhas incluindo testes. Demonstra os 7 requisitos do briefing; não tenta implementar a arquitetura inteira.
+Implementação dos milestones M1–M8 (doc F) em Rust, ~6k linhas incluindo testes. M1–M5 demonstram os 7 requisitos do briefing; M6–M8 acrescentam grafo de conhecimento, processos de background e auto-melhoria governada. M9 (hardening) não foi feito.
 
 ## Estrutura
 
@@ -10,11 +10,19 @@ src/store.rs          event log hash-encadeado (SQLite WAL) + projeções + rebu
 src/kernel.rs         processos, ciclo de vida, capabilities, budgets, mailboxes, recuperação
 src/llm.rs            trait LlmProvider (formato OpenAI), OpenRouter, MockProvider
 src/gateway.rs        ferramentas visíveis por capability, shell em sandbox bwrap
-src/memory.rs         parágrafos com proveniência, validador, FTS5, render Markdown
+src/memory.rs         parágrafos com proveniência, validador (inclui relações), FTS5, lotes desfazíveis, render
+src/graph.rs          M6: entidades/arestas tipadas, roteador what/why/when/who, travessia em beam
+src/maintenance.rs    M7: undo de lotes, dedupe, agendamento do consolidador de background
+src/policy.rs         M8: política versionada, rotas de modelo, aprovação, canário, rollback
+src/eval.rs           M8: estatísticas do otimizador, executor de suíte, gates
 src/edg.rs            mineração de EDG e nós com guards/resultado esperado
 src/runtime.rs        scheduler concorrente + loop dirigido pelo modelo + reuso guardado
 src/main.rs           CLI
 tests/prototype.rs    13 testes de aceitação (modelo mock, sem rede)
+tests/hardening.rs    6 testes: formato OpenRouter (servidor falso), isolamento da chave, SIGKILL do binário,
+                      IPC entre reinícios, render reproduzível, suspend externo, budget de filhos
+tests/graph.rs        5 testes M6   tests/background.rs  4 testes M7   tests/selfimprove.rs  4 testes M8
+bench/                benchmark contra omp e Claude Code (ver bench/README.md)
 ```
 
 Dependências: `tokio`, `rusqlite` (bundled, FTS5), `reqwest` (rustls), `serde`/`serde_json`, `clap`, `uuid`, `blake3`, `anyhow`.
@@ -26,7 +34,7 @@ cargo build --release
 ```
 
 ```bash
-export OPENROUTER_API_KEY=...        # nunca vai para log, memória ou sandbox
+export OPENROUTER_API_KEY=...        # ou OPEN_ROUTER_KEY; nunca vai para log, memória ou sandbox
 export ACOS_MODEL=anthropic/claude-sonnet-5.5   # qualquer id de modelo do OpenRouter
 ```
 
@@ -34,7 +42,7 @@ export ACOS_MODEL=anthropic/claude-sonnet-5.5   # qualquer id de modelo do OpenR
 ./target/release/acos -v run "conte as linhas de cada arquivo .rs em src/" --workspace .
 ```
 
-Comandos: `run` (submete e roda; `--detach` só submete), `resume [id] [--add-llm-calls N]`, `serve` (daemon), `ps`, `log [id] [--kind exec.]`, `mem search|recent|core`, `verify` (cadeia de hashes), `rebuild` (projeções a partir do log). Dados em `./.acos` (ou `--home` / `ACOS_HOME`); a memória renderizada fica em `.acos/memory/`.
+Comandos: `run` (submete e roda; `--detach` só submete; `--json` para relatório legível por máquina, somando processos filhos), `resume [id] [--add-llm-calls N] [--json]`, `suspend <id>` (um processo em execução para no próximo passo), `serve` (daemon), `ps`, `log [id] [--kind exec.]`, `mem search [--mode why]|recent|core|entity <nome>|batches|undo <batch>`, `maintain [--force]` (dedupe + consolidador), `policy show|history|propose|promote|rollback`, `proposals list|show|generate|evaluate|approve [--canary F] [--force]`, `verify` (cadeia de hashes), `rebuild` (projeções a partir do log). `--model auto` (padrão) escolhe o modelo pela política ativa. Dados em `./.acos` (ou `--home` / `ACOS_HOME`); a memória renderizada fica em `.acos/memory/`.
 
 Sem chave: `--provider demo` usa um modelo roteirizado offline (olha o diretório e responde) — útil para ver persistência, reuso e `ps`/`log`.
 
@@ -51,6 +59,24 @@ Sem chave: `--provider demo` usa um modelo roteirizado offline (olha o diretóri
 | 7 | ≥2 processos concorrentes | Dois processos com modelos e budgets distintos em paralelo; pai cria filho com capabilities atenuadas, espera em `recv` (estado `waiting`) e recebe a resposta | `r7_two_processes_run_concurrently_…`, `r7b_parent_spawns_attenuated_child_…` |
 | — | Budgets | Esgotar `llm_calls` suspende; `resume` com mais budget continua | `budget_exhaustion_suspends_and_resume_continues` |
 | — | Sandbox | Arquivo fora do workspace invisível; env limpo | `sandbox_hides_files_outside_workspace_and_clears_env` |
+| 6 | `kill -9` real | O binário é morto com SIGKILL no meio de uma inferência; `acos resume` conclui sem repetir a ação | `sigkill_of_the_real_binary_then_resume` |
+| — | OpenRouter e chave | Formato da API contra um servidor falso; custo/tokens contabilizados; a chave não aparece no banco, na memória nem no workspace | `openrouter_wire_format_usage_and_key_isolation` |
+| 7 | IPC durável | Mensagem enviada a um processo em espera sobrevive a reinício | `message_survives_restart_between_send_and_receive` |
+| 3 | Render reproduzível | Apagar `memory/` e reconstruir do log dá arquivos idênticos | `rendered_memory_is_reproducible_from_the_log` |
+| — | Suspensão externa | `suspend` para processos prontos e em execução | `external_suspend_stops_ready_and_running_processes` |
+| — | Budget de filhos | Reservado do pai no `spawn`, sobra devolvida ao terminar | `child_budget_is_reserved_from_parent_and_unused_part_returned` |
+| M6 | Pergunta "por que" | Resposta só alcançável por aresta causal: FTS não acha, o grafo acha | `why_question_finds_cause_that_text_search_misses` |
+| M6 | Entidades e tempo | `[[Atlas]]` liga parágrafos; modo when ordena por `when` | `entity_mentions_connect_paragraphs_and_when_orders_chronologically` |
+| M6 | Validador de relações | Ponta inexistente, causal sem evidência, tipo inválido: rejeitados; apagar parágrafo remove arestas | `validator_guards_relations_and_deletes_clean_up_edges` |
+| M6 | Migração | Schema antigo: projeções reconstruídas do log, idênticas | `projections_migrate_by_rebuilding_from_the_log` |
+| M7 | Undo | Lote misto (criar/editar/apagar/core/relação) desfeito exatamente; recusado se houve edição posterior | `undo_restores_memory_exactly_and_refuses_on_later_edits` |
+| M7 | Dedupe | Duplicatas fundidas com união de fontes, links redirecionados, desfazível | `dedupe_merges_duplicates_keeps_provenance_and_redirects_links` |
+| M7 | Consolidador | Processo de background só com caps de memória; shell negado; não se autodispara | `consolidator_runs_in_background_with_memory_only_capabilities` |
+| M7 | Prioridade | Processo de usuário termina enquanto o de background ainda roda, com 1 slot | `background_work_never_delays_user_processes` |
+| M8 | Política | Campos fora da lista branca rejeitados; rotas por palavra-chave; `--force` registrado | `policy_validates_whitelisted_fields_and_routes_models` |
+| M8 | Ponta a ponta | Proposta avaliada (gates), canário, promoção, rollback; proposta pior rejeitada e não aprovável | `evaluation_gates_canary_promote_and_rollback` |
+| M8 | Canário | Queda de sucesso no canário dispara rollback automático | `canary_rolls_back_automatically_on_regression` |
+| M8 | Otimizador | Só lê estatísticas e propõe; shell/aprovação negados; não vê held-out | `optimizer_can_only_propose` |
 
 ```bash
 cargo test
@@ -61,12 +87,17 @@ cargo test
 | Simplificação | Consequência | Milestone |
 |---|---|---|
 | Guard de shell = hash do workspace inteiro | Conservador: qualquer mudança no workspace invalida o reuso; caro em workspaces enormes | M4+: leituras declaradas/observadas por arquivo |
-| Família de tarefas = objetivo normalizado idêntico + mesmo workspace | Reuso só para repetições literais | M8: classificador de família avaliado |
-| EDG = prefixo de ações reutilizáveis (shell, memory_search) | Não reutiliza depois da primeira ação com efeito em memória/IPC | M7 |
-| A resposta final sempre passa pelo modelo | No máximo as chamadas de "decidir ação" são economizadas | M8 (famílias determinísticas promovidas pelo avaliador) |
-| Validação e commit de memória não são uma única transação | Corrida rara entre dois escritores; `expected_version` mitiga | M7 |
-| Budget do filho é limitado mas não descontado do pai | Pai + filhos podem gastar mais que o budget do pai | M5+ |
+| Família de tarefas = objetivo normalizado idêntico + mesmo workspace | Reuso só para repetições literais | Aberto (classificador de família avaliado) |
+| EDG = prefixo de ações reutilizáveis (shell, memory_search) | Não reutiliza depois da primeira ação com efeito em memória/IPC | Aberto |
+| A resposta final sempre passa pelo modelo | No máximo as chamadas de "decidir ação" são economizadas | Aberto |
+| Validação e commit de memória não são uma única transação | Corrida rara entre dois escritores; `expected_version` mitiga; undo checa versões | M9 |
+| Budget do filho reservado do pai, mas só devolvido quando o filho termina com sucesso | Filho falho/suspenso mantém a reserva presa | M9 |
 | Edições humanas em `memory/*.md` não são reimportadas | Os arquivos são somente leitura na prática | M6 |
-| Sem grafos tipados, sem consolidação, sem auto-melhoria | Só FTS + recentes + core | M6, M7, M8 |
+| Roteador de consulta por palavras-chave; arestas "semantic" só quando afirmadas (sem vetores) | Perguntas mal formuladas caem no modo what | M9 (vetores, se medido) |
+| Gates sem teste estatístico; poucas repetições | Diferenças pequenas podem ser ruído | Ao rodar com modelo real: `--reps` ≥ 3 |
+| Política não altera prompts nem ferramentas (proposital) | Auto-melhoria limitada a roteamento/limiares | Por desenho |
 | Sandbox depende de `bwrap`; sem ele roda sem isolamento (com aviso, registrado em cada receipt) | — | M9 (Landlock) |
 | Um processo `acos` por vez sobre o mesmo `--home` | `serve` e `run` simultâneos competem pelo mesmo processo | M9 (lock de daemon + API local) |
+
+## Verificação com modelo real
+Em 2026-12-09, com `anthropic/claude-haiku-5.5` via OpenRouter, uma tarefa de CSV terminou com sucesso: 5 chamadas, ~12k tokens de entrada, US$ 0,002, memória gravada com proveniência. A execução revelou que o modelo cita ids como foram exibidos (`"receipt evt_…"`); o validador agora normaliza isso em vez de rejeitar.

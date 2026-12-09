@@ -28,6 +28,7 @@ pub fn default_caps() -> Vec<CapSpec> {
         CapSpec::new("memory_search", "*"),
         CapSpec::new("memory_write", "topics/"),
         CapSpec::new("memory_write", "core"),
+        CapSpec::new("memory_write", "graph"),
         CapSpec::new("spawn", "*"),
         CapSpec::new("send", "*"),
         CapSpec::new("recv", "*"),
@@ -73,6 +74,8 @@ pub struct ProcessInfo {
     pub usage: Usage,
     pub state: String,
     pub state_detail: Option<String>,
+    pub background: bool,
+    pub policy: String,
 }
 
 impl ProcessInfo {
@@ -105,6 +108,23 @@ pub struct ProcSpec {
     pub caps: Vec<CapSpec>,
     pub budget: Budget,
     pub parent: Option<String>,
+    /// Background (system) work: runs in its own slot and never delays user processes.
+    pub background: bool,
+    /// Policy version; None = choose (active, or canary for a sample of processes).
+    pub policy: Option<String>,
+}
+
+/// Fill in the policy version and resolve `model == "auto"` through its routes.
+pub fn resolve_policy(store: &Store, mut spec: ProcSpec) -> Result<ProcSpec> {
+    let version = match spec.policy.take() {
+        Some(v) => v,
+        None => crate::policy::choose_version(store)?,
+    };
+    if spec.model == "auto" {
+        spec.model = crate::policy::get(store, &version)?.model_for(&spec.objective).to_string();
+    }
+    spec.policy = Some(version);
+    Ok(spec)
 }
 
 /// Events that create a task and its process and make it Ready.
@@ -124,7 +144,7 @@ pub fn spawn_events(spec: &ProcSpec) -> (String, String, Vec<NewEvent>) {
             Some(&pid),
             "proc.created",
             json!({"process_id": pid, "task_id": task_id, "parent_id": spec.parent,
-                   "objective": spec.objective, "model": spec.model, "workspace": ws,
+                   "objective": spec.objective, "model": spec.model, "workspace": ws, "background": spec.background, "policy": spec.policy.clone().unwrap_or_else(|| crate::policy::BUILTIN.into()),
                    "caps": spec.caps, "budget": spec.budget}),
         ),
         state_event(&pid, "ready", None),
@@ -134,7 +154,7 @@ pub fn spawn_events(spec: &ProcSpec) -> (String, String, Vec<NewEvent>) {
 
 pub fn submit(store: &Store, spec: ProcSpec) -> Result<String> {
     let ws = std::fs::canonicalize(&spec.workspace)?;
-    let spec = ProcSpec { workspace: ws, ..spec };
+    let spec = resolve_policy(store, ProcSpec { workspace: ws, ..spec })?;
     let (_, pid, evs) = spawn_events(&spec);
     store.commit(evs)?;
     Ok(pid)
@@ -145,7 +165,7 @@ pub fn state_event(pid: &str, state: &str, detail: Option<&str>) -> NewEvent {
 }
 
 const PROC_COLS: &str =
-    "id, task_id, parent_id, objective, model, workspace, caps, budget, usage, state, state_detail";
+    "id, task_id, parent_id, objective, model, workspace, caps, budget, usage, state, state_detail, background, policy";
 
 fn row_to_proc(r: &rusqlite::Row) -> rusqlite::Result<ProcessInfo> {
     let caps: String = r.get(6)?;
@@ -164,6 +184,8 @@ fn row_to_proc(r: &rusqlite::Row) -> rusqlite::Result<ProcessInfo> {
         usage: serde_json::from_str(&usage).unwrap_or_default(),
         state: r.get(9)?,
         state_detail: r.get(10)?,
+        background: r.get(11)?,
+        policy: r.get(12)?,
     })
 }
 
@@ -222,6 +244,36 @@ pub fn resume(store: &Store, pid: &str, extra_llm_calls: u64) -> Result<()> {
     }
     evs.push(state_event(pid, "ready", Some("resumed")));
     store.commit(evs)?;
+    Ok(())
+}
+
+/// A non-persisted identity for kernel-side maintenance that must still go
+/// through the memory validator (dedupe, undo checks).
+pub fn system_identity(store_home: &std::path::Path) -> ProcessInfo {
+    ProcessInfo {
+        id: "system".into(),
+        task_id: String::new(),
+        parent_id: None,
+        objective: "maintenance".into(),
+        model: "system".into(),
+        workspace: store_home.to_path_buf(),
+        caps: vec![CapSpec::new("memory_write", "*"), CapSpec::new("memory_search", "*")],
+        budget: Budget::default(),
+        usage: Usage::default(),
+        state: "running".into(),
+        state_detail: None,
+        background: true,
+        policy: crate::policy::BUILTIN.into(),
+    }
+}
+
+/// Suspend a process. A running process notices at its next step boundary.
+pub fn suspend(store: &Store, pid: &str, reason: &str) -> Result<()> {
+    let p = get_process(store, pid)?;
+    if !matches!(p.state.as_str(), "ready" | "running" | "waiting" | "created") {
+        bail!("process {pid} is {} and cannot be suspended", p.state);
+    }
+    store.commit(vec![state_event(pid, "suspended", Some(reason))])?;
     Ok(())
 }
 

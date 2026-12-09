@@ -69,3 +69,16 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
         }
     }
 }
+
+/// Stable entity id from a display name: "Atlas Project" -> "ent_atlas-project".
+pub fn entity_id(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    format!("ent_{}", slug.trim_matches('-'))
+}

@@ -103,12 +103,19 @@ pub struct OpenRouter {
 }
 
 impl OpenRouter {
-    /// Reads `OPENROUTER_API_KEY`. The key lives only in this struct: it is never
-    /// written to events, memory, transcripts, or the sandbox environment.
+    /// Reads `OPENROUTER_API_KEY` (or `OPEN_ROUTER_KEY`). The key lives only in
+    /// this struct: it is never written to events, memory, transcripts, or the
+    /// sandbox environment.
     pub fn from_env() -> Result<Self> {
-        let api_key = std::env::var("OPENROUTER_API_KEY").context("OPENROUTER_API_KEY is not set")?;
+        let api_key = std::env::var("OPENROUTER_API_KEY")
+            .or_else(|_| std::env::var("OPEN_ROUTER_KEY"))
+            .context("set OPENROUTER_API_KEY (or OPEN_ROUTER_KEY)")?;
         let base_url =
             std::env::var("OPENROUTER_BASE_URL").unwrap_or_else(|_| "https://openrouter.ai/api/v1".into());
+        Self::new(api_key, base_url)
+    }
+
+    pub fn new(api_key: String, base_url: String) -> Result<Self> {
         let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
         Ok(OpenRouter { client, api_key, base_url })
     }

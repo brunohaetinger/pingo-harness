@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 const OUTPUT_CLIP: usize = 16_000;
+const BACKGROUND_SLOTS: usize = 1;
 
 pub const SYSTEM_PROMPT: &str = "You are a cognitive process running inside ACOS, a persistent runtime for autonomous agents. \
 You decide how to approach your objective; nothing about your workflow is prescribed. \
@@ -96,20 +97,33 @@ impl Runtime {
             self.log(&pid, "recovered after interruption");
         }
         let mut set: JoinSet<Result<()>> = JoinSet::new();
-        let mut running: HashMap<tokio::task::Id, String> = HashMap::new();
+        // task id -> (process id, is background)
+        let mut running: HashMap<tokio::task::Id, (String, bool)> = HashMap::new();
         loop {
-            let busy: HashSet<String> = running.values().cloned().collect();
+            let busy: HashSet<String> = running.values().map(|(p, _)| p.clone()).collect();
+            let mut user_running = running.values().filter(|(_, bg)| !bg).count();
+            let mut bg_running = running.len() - user_running;
             for p in kernel::list_processes(&self.store, Some("ready"))? {
-                if running.len() >= self.max_concurrency {
-                    break;
-                }
                 if busy.contains(&p.id) {
                     continue;
+                }
+                // User processes get `max_concurrency` slots; background work gets
+                // its own single slot, so it can never delay a user process.
+                if p.background {
+                    if bg_running >= BACKGROUND_SLOTS {
+                        continue;
+                    }
+                    bg_running += 1;
+                } else {
+                    if user_running >= self.max_concurrency {
+                        continue;
+                    }
+                    user_running += 1;
                 }
                 let rt = self.clone();
                 let pid = p.id.clone();
                 let h = set.spawn(async move { rt.run_process(&pid).await });
-                running.insert(h.id(), p.id);
+                running.insert(h.id(), (p.id, p.background));
             }
             if set.is_empty() {
                 return Ok(());
@@ -121,13 +135,14 @@ impl Runtime {
                         Some(Err(je)) => (je.id(), Err(anyhow!("process task panicked: {je}"))),
                         None => continue,
                     };
-                    if let Some(pid) = running.remove(&tid) {
+                    if let Some((pid, _)) = running.remove(&tid) {
                         if let Err(e) = outcome {
                             self.log(&pid, format!("failed: {e:#}"));
                             self.store.commit(vec![
                                 NewEvent::new(Some(&pid), "proc.error", json!({"error": format!("{e:#}")})),
                                 state_event(&pid, "failed", Some(&format!("{e:#}"))),
                             ])?;
+                            self.record_eval(&pid)?;
                         }
                     }
                 }
@@ -178,7 +193,7 @@ impl Runtime {
         }
 
         // Guarded reuse of previously resolved decisions, before any inference.
-        if transcript.len() == 2 {
+        if transcript.len() == 2 && crate::policy::get(&self.store, &p.policy)?.reuse_enabled {
             self.try_reuse(pid, &mut transcript).await?;
         }
 
@@ -186,6 +201,11 @@ impl Runtime {
         loop {
             turn += 1;
             let p = kernel::get_process(&self.store, pid)?;
+            if p.state != "running" {
+                // Suspended (or otherwise changed) from outside: stop at this step boundary.
+                self.log(pid, format!("stopping: state changed to {}", p.state));
+                return Ok(());
+            }
             if let Some(dim) = p.exhausted(true) {
                 self.log(pid, format!("suspended: budget {dim} exhausted"));
                 self.store.commit(vec![
@@ -247,7 +267,8 @@ impl Runtime {
             .unwrap_or_default();
         let core = memory::core(&self.store)?;
         let recent = memory::recent(&self.store, 5)?;
-        let related = memory::search(&self.store, &p.objective, 5)?;
+        let limit = crate::policy::get(&self.store, &p.policy)?.retrieval_limit as usize;
+        let related = crate::graph::retrieve(&self.store, &p.objective, None, limit)?;
         let mut u = format!("[task {anchor}] Objective: {}\n\nYour process id: {}", p.objective, p.id);
         if let Some(parent) = &p.parent_id {
             u.push_str(&format!(" (child of {parent}; your final answer is sent to it)"));
@@ -255,7 +276,7 @@ impl Runtime {
         u.push_str(&format!("\nWorkspace: {}", p.workspace.display()));
         u.push_str(&format!("\n\n## Core memory\n{}", if core.is_empty() { "(empty)".into() } else { core }));
         u.push_str(&format!("\n\n## Recent memory\n{}", memory::format_paragraphs(&recent)));
-        u.push_str(&format!("\n\n## Memory related to the objective\n{}", memory::format_paragraphs(&related)));
+        u.push_str(&format!("\n\n## Memory related to the objective\n{}", related.render()));
         Ok(vec![ChatMessage::system(SYSTEM_PROMPT), ChatMessage::user(u)])
     }
 
@@ -437,7 +458,8 @@ impl Runtime {
             "exec.intent",
             json!({"call_id": call.id, "tool": name, "args": args, "origin": "model"}),
         );
-        let known = ["shell", "memory_search", "memory_write", "spawn", "send", "recv"].contains(&name);
+        let known = ["shell", "memory_search", "memory_write", "spawn", "send", "recv", "eval_stats", "propose_policy"]
+            .contains(&name);
         let denial = if !known {
             Some(format!("unknown tool '{name}'"))
         } else if !p.has_tool(name) {
@@ -502,12 +524,14 @@ impl Runtime {
             }
             "memory_search" => {
                 let pre = format!("mem:{}", memory::mem_rev(&self.store)?);
-                let hits = memory::search(
+                let mode = args["mode"].as_str().and_then(crate::graph::Mode::parse);
+                let r = crate::graph::retrieve(
                     &self.store,
                     args["query"].as_str().unwrap_or(""),
+                    mode,
                     args["limit"].as_u64().unwrap_or(8).min(25) as usize,
                 )?;
-                let mut o = ExecOutcome::simple(0, memory::format_paragraphs(&hits));
+                let mut o = ExecOutcome::simple(0, r.render());
                 o.pre_state = pre.clone();
                 o.post_state = pre;
                 o
@@ -530,11 +554,20 @@ impl Runtime {
                                     o["paragraph"]["doc_path"].as_str().unwrap_or("")
                                 ),
                                 Some("delete") => format!("delete {}", o["id"].as_str().unwrap_or("")),
+                                Some("relate") => format!(
+                                    "relation {} {} {} -> {}",
+                                    o["edge"]["id"].as_str().unwrap_or(""),
+                                    o["edge"]["kind"].as_str().unwrap_or(""),
+                                    o["edge"]["src"].as_str().unwrap_or(""),
+                                    o["edge"]["dst"].as_str().unwrap_or("")
+                                ),
+                                Some("unrelate") => format!("removed relation {}", o["id"].as_str().unwrap_or("")),
                                 _ => "core updated".into(),
                             })
                             .collect();
                         let mut o = ExecOutcome::simple(0, format!("committed:\n- {}", summary.join("\n- ")));
-                        o.extra.push(NewEvent::new(Some(pid), "memory.committed", json!({"ops": ops})));
+                        let origin = if p.background { format!("background:{pid}") } else { format!("process:{pid}") };
+                        o.extra.push(memory::commit_event(Some(pid), ops, &origin));
                         o.render_memory = true;
                         o
                     }
@@ -549,12 +582,18 @@ impl Runtime {
                     Ok(c) => c,
                     Err(e) => return Ok(ExecOutcome::simple(1, format!("rejected: {e}"))),
                 };
+                // The child's budget is carved out of the parent's remaining budget
+                // (at most half of it) and the unused part is returned when it finishes.
                 let remaining = p.budget.llm_calls.saturating_sub(p.usage.llm_calls);
-                let llm_calls = args["llm_calls"].as_u64().unwrap_or(10).min(remaining / 2).max(1);
+                if remaining < 2 {
+                    return Ok(ExecOutcome::simple(1, "rejected: not enough llm_calls budget left to delegate".into()));
+                }
+                let llm_calls = args["llm_calls"].as_u64().unwrap_or(10).clamp(1, remaining / 2);
+                let tokens_left = p.budget.tokens.saturating_sub(p.usage.tokens_in + p.usage.tokens_out);
                 let budget = kernel::Budget {
                     llm_calls,
                     tool_calls: (p.budget.tool_calls.saturating_sub(p.usage.tool_calls) / 2).max(1),
-                    tokens: (p.budget.tokens / 2).max(1),
+                    tokens: (tokens_left / 2).max(1),
                     children: p.budget.children.saturating_sub(p.usage.children + 1),
                 };
                 let spec = ProcSpec {
@@ -564,9 +603,17 @@ impl Runtime {
                     caps,
                     budget,
                     parent: Some(pid.to_string()),
+                    background: p.background,
+                    policy: Some(p.policy.clone()),
                 };
                 let (_, child, mut evs) = kernel::spawn_events(&spec);
                 evs.push(NewEvent::new(Some(pid), "budget.charged", json!({"children": 1})));
+                evs.push(NewEvent::new(
+                    Some(pid),
+                    "budget.reserved",
+                    json!({"llm_calls": -(budget_i(spec.budget.llm_calls)), "tool_calls": -(budget_i(spec.budget.tool_calls)),
+                           "tokens": -(budget_i(spec.budget.tokens)), "for_child": child}),
+                ));
                 let mut o = ExecOutcome::simple(0, format!("spawned {child} (model {}, llm_calls {llm_calls})", spec.model));
                 o.extra = evs;
                 o
@@ -590,8 +637,51 @@ impl Runtime {
                 }
                 None => ExecOutcome::simple(1, "no message".into()),
             },
+            "eval_stats" => ExecOutcome::simple(0, crate::eval::stats_report(&self.store)?.to_string()),
+            "propose_policy" => {
+                let hypothesis = args["hypothesis"].as_str().unwrap_or("");
+                let target = args["target"].as_str().unwrap_or("");
+                match crate::policy::propose_event(&self.store, pid, &args["policy"], hypothesis, target) {
+                    Ok(ev) => {
+                        let id = ev.payload["proposal_id"].as_str().unwrap_or("").to_string();
+                        let mut o = ExecOutcome::simple(
+                            0,
+                            format!("proposal {id} recorded. It will be evaluated against the active policy; only the user can activate it."),
+                        );
+                        o.extra.push(ev);
+                        o
+                    }
+                    Err(e) => ExecOutcome::simple(1, format!("rejected: {e:#}")),
+                }
+            }
             other => ExecOutcome::simple(127, format!("unknown tool {other}")),
         })
+    }
+
+    /// One evaluation record per terminal process; feeds the optimizer and the
+    /// canary watchdog.
+    fn record_eval(&self, pid: &str) -> Result<()> {
+        let p = kernel::get_process(&self.store, pid)?;
+        let created = self.store.events(Some(pid), Some("proc.created"))?.first().map(|e| e.ts).unwrap_or(0);
+        let denials = self
+            .store
+            .events(Some(pid), Some("exec.decision"))?
+            .iter()
+            .filter(|e| e.payload["allowed"] == false)
+            .count();
+        let u = &p.usage;
+        self.store.commit_one(NewEvent::new(
+            Some(pid),
+            "eval.recorded",
+            json!({"process_id": pid, "task_id": p.task_id, "policy": p.policy, "model": p.model,
+                   "state": p.state, "llm_calls": u.llm_calls, "tool_calls": u.tool_calls,
+                   "reused": u.reused_calls, "tokens": u.tokens_in + u.tokens_out, "cost": u.cost_usd,
+                   "wall_ms": crate::util::now_ms() - created, "denials": denials}),
+        ))?;
+        if let Some(reason) = crate::policy::canary_check(&self.store, 5)? {
+            eprintln!("acos: canary rolled back automatically ({reason})");
+        }
+        Ok(())
     }
 
     fn wait(&self, pid: &str) -> Result<()> {
@@ -616,6 +706,15 @@ impl Runtime {
             state_event(pid, "done", None),
         ];
         if let Some(parent) = &p.parent_id {
+            let u = &p.usage;
+            evs.push(NewEvent::new(
+                Some(parent),
+                "budget.returned",
+                json!({"llm_calls": budget_i(p.budget.llm_calls.saturating_sub(u.llm_calls)),
+                       "tool_calls": budget_i(p.budget.tool_calls.saturating_sub(u.tool_calls)),
+                       "tokens": budget_i(p.budget.tokens.saturating_sub(u.tokens_in + u.tokens_out)),
+                       "from_child": pid}),
+            ));
             evs.extend(kernel::ipc_send_events(&self.store, pid, parent, &format!("[child {pid} finished]\n{answer}"))?);
         }
         self.store.commit(evs)?;
@@ -623,10 +722,15 @@ impl Runtime {
         if let Some(ev) = edg::mine(&self.store, pid, &family)? {
             self.store.commit_one(ev)?;
         }
+        self.record_eval(pid)?;
         self.log(pid, "done");
         self.notify.notify_one();
         Ok(())
     }
+}
+
+fn budget_i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 fn tool_text(receipt_id: &str, out: &ExecOutcome, note: Option<&str>) -> String {

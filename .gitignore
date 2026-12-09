@@ -1,2 +1,5 @@
 target/
 .acos/
+.env
+bench/results/
+bench/config.env

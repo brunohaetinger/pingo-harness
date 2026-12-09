@@ -1,6 +1,7 @@
 use acos::kernel::{self, default_caps, Budget, ProcSpec};
 use acos::llm::{script, LlmProvider, MockProvider, OpenRouter};
-use acos::memory;
+use acos::maintenance::{self, ConsolidationConfig};
+use acos::{eval, graph, memory, policy};
 use acos::runtime::Runtime;
 use acos::store::Store;
 use anyhow::Result;
@@ -8,6 +9,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "acos", about = "ACOS prototype: persistent, event-sourced runtime for cognitive processes")]
@@ -18,6 +20,9 @@ struct Cli {
     /// LLM provider: openrouter (needs OPENROUTER_API_KEY) or demo (offline scripted model).
     #[arg(long, env = "ACOS_PROVIDER", default_value = "openrouter", global = true)]
     provider: String,
+    /// Model for background consolidation. Env: ACOS_BG_MODEL.
+    #[arg(long, env = "ACOS_BG_MODEL", default_value = "anthropic/claude-haiku-5.5", global = true)]
+    bg_model: String,
     /// Max concurrently running processes.
     #[arg(long, default_value_t = 4, global = true)]
     concurrency: usize,
@@ -33,8 +38,8 @@ enum Cmd {
     /// Submit an objective as a new process and run until idle.
     Run {
         objective: String,
-        /// OpenRouter model id. Env: ACOS_MODEL.
-        #[arg(long, env = "ACOS_MODEL", default_value = "anthropic/claude-sonnet-5.5")]
+        /// OpenRouter model id, or `auto` to route through the active policy. Env: ACOS_MODEL.
+        #[arg(long, env = "ACOS_MODEL", default_value = "auto")]
         model: String,
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
@@ -43,6 +48,9 @@ enum Cmd {
         /// Submit without running (start it later with `resume` or `serve`).
         #[arg(long)]
         detach: bool,
+        /// Print a machine-readable JSON report (for benchmarks).
+        #[arg(long)]
+        json: bool,
     },
     /// Recover interrupted processes and run everything runnable. With an id,
     /// also resume that suspended/waiting process (optionally adding budget).
@@ -50,6 +58,14 @@ enum Cmd {
         id: Option<String>,
         #[arg(long, default_value_t = 0)]
         add_llm_calls: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Suspend a process (a running one stops at its next step).
+    Suspend {
+        id: String,
+        #[arg(long, default_value = "manual")]
+        reason: String,
     },
     /// Keep running as a daemon, scheduling processes as they become ready.
     Serve,
@@ -66,6 +82,23 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MemCmd,
     },
+    /// Maintenance pass: deduplicate memory and, if enough changed, run the
+    /// background consolidator (an LLM process with memory-only capabilities).
+    Maintain {
+        /// Schedule consolidation even below the usual threshold.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Runtime policy: show, history, propose, promote a canary, roll back.
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
+    /// Self-improvement proposals: list, generate (optimizer), evaluate, approve.
+    Proposals {
+        #[command(subcommand)]
+        cmd: ProposalCmd,
+    },
     /// Verify the event log hash chain.
     Verify,
     /// Rebuild all projections (and rendered memory) from the event log.
@@ -73,10 +106,74 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum PolicyCmd {
+    /// Active policy, canary and recent evaluation stats.
+    Show,
+    /// Activations and rollbacks, oldest first.
+    History,
+    /// Propose a policy from a JSON file (fields: default_model, routes, bg_model,
+    /// reuse_enabled, retrieval_limit).
+    Propose {
+        file: PathBuf,
+        #[arg(long)]
+        hypothesis: String,
+        #[arg(long, default_value = "cost")]
+        target: String,
+    },
+    /// Make the running canary the active policy.
+    Promote,
+    /// Drop the canary, or re-activate the previous policy.
+    Rollback {
+        #[arg(long, default_value = "manual rollback")]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProposalCmd {
+    List,
+    /// Show one proposal with its policy and evaluation report.
+    Show { id: String },
+    /// Run the optimizer process (reads stats, may propose; cannot activate).
+    Generate {
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Run the suite under baseline and candidate and apply the gates.
+    Evaluate {
+        id: String,
+        #[arg(long, default_value = "bench/tasks")]
+        suite: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        reps: usize,
+    },
+    /// Activate a proposal (requires passed gates unless --force; recorded either way).
+    Approve {
+        id: String,
+        /// Activate for only this fraction of new processes, e.g. 0.2.
+        #[arg(long)]
+        canary: Option<f64>,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum MemCmd {
-    Search { query: String },
+    /// Graph-aware search; mode is inferred from the wording unless given.
+    Search {
+        query: String,
+        #[arg(long)]
+        mode: Option<String>,
+    },
     Recent,
     Core,
+    /// Paragraphs that mention an entity, e.g. `mem entity Atlas`.
+    Entity { name: String },
+    /// Committed memory batches, newest first.
+    Batches,
+    /// Undo a committed batch (refused if anything it touched changed since).
+    Undo { batch_id: String },
 }
 
 fn provider(name: &str) -> Result<Arc<dyn LlmProvider>> {
@@ -103,7 +200,7 @@ async fn main() -> Result<()> {
         Ok(Runtime::with(store, provider(&cli.provider)?, cli.concurrency, cli.verbose))
     };
     match cli.cmd {
-        Cmd::Run { objective, model, workspace, llm_calls, detach } => {
+        Cmd::Run { objective, model, workspace, llm_calls, detach, json } => {
             let pid = kernel::submit(
                 &store,
                 ProcSpec {
@@ -113,28 +210,119 @@ async fn main() -> Result<()> {
                     caps: default_caps(),
                     budget: Budget { llm_calls, ..Budget::default() },
                     parent: None,
+            background: false,
+            policy: None,
                 },
             )?;
-            println!("process {pid}");
+            if !json {
+                println!("process {pid}");
+            }
             if !detach {
+                let t = Instant::now();
                 rt(store.clone())?.run_until_idle().await?;
-                report(&store, &pid)?;
+                report(&store, &pid, json, t.elapsed().as_millis() as u64)?;
+            } else if json {
+                println!("{}", json!({"process_id": pid, "state": "ready"}));
             }
         }
-        Cmd::Resume { id, add_llm_calls } => {
+        Cmd::Resume { id, add_llm_calls, json } => {
             if let Some(id) = &id {
                 kernel::resume(&store, id, add_llm_calls)?;
             }
+            let t = Instant::now();
             rt(store.clone())?.run_until_idle().await?;
-            if let Some(id) = &id {
-                report(&store, id)?;
-            } else {
-                print_ps(&store)?;
+            match &id {
+                Some(id) => report(&store, id, json, t.elapsed().as_millis() as u64)?,
+                None => print_ps(&store)?,
             }
+        }
+        Cmd::Suspend { id, reason } => {
+            kernel::suspend(&store, &id, &reason)?;
+            println!("suspended {id}");
         }
         Cmd::Serve => {
             eprintln!("acos: serving from {}", cli.home.display());
-            rt(store)?.serve(std::time::Duration::from_secs(1)).await?;
+            let runtime = rt(store.clone())?;
+            let cfg = ConsolidationConfig { model: cli.bg_model.clone(), min_changes: 5, max_paragraphs: 40 };
+            let mut last_maintenance = Instant::now();
+            loop {
+                runtime.run_until_idle().await?;
+                if last_maintenance.elapsed() >= std::time::Duration::from_secs(60) {
+                    let r = maintenance::tick(&store, &cfg)?;
+                    if cli.verbose && r != json!({"dedupe_batch": null, "consolidator": null}) {
+                        eprintln!("acos: maintenance {r}");
+                    }
+                    last_maintenance = Instant::now();
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        Cmd::Policy { cmd } => match cmd {
+            PolicyCmd::Show => println!("{}", serde_json::to_string_pretty(&eval::stats_report(&store)?)?),
+            PolicyCmd::History => {
+                for e in store.events(None, Some("policy."))? {
+                    if e.kind != "policy.proposed" {
+                        println!("{:>6} {} {}", e.seq, e.kind, e.payload);
+                    }
+                }
+            }
+            PolicyCmd::Propose { file, hypothesis, target } => {
+                let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+                let ev = policy::propose_event(&store, "user", &body, &hypothesis, &target)?;
+                let id = ev.payload["proposal_id"].as_str().unwrap_or("").to_string();
+                store.commit_one(ev)?;
+                println!("{id}");
+            }
+            PolicyCmd::Promote => println!("active: {}", policy::promote(&store, "user")?),
+            PolicyCmd::Rollback { reason } => println!("active: {}", policy::rollback(&store, &reason)?),
+        },
+        Cmd::Proposals { cmd } => match cmd {
+            ProposalCmd::List => {
+                for p in policy::proposals(&store)? {
+                    println!("{}", eval::proposal_summary(&p));
+                }
+            }
+            ProposalCmd::Show { id } => {
+                let p = eval::require_proposal(&store, &id)?;
+                println!("{}", eval::proposal_summary(&p));
+                println!("{}", serde_json::to_string_pretty(&policy::get(&store, &id)?)?);
+                if let Some(r) = p.report {
+                    println!("{}", serde_json::to_string_pretty(&json!({"gates": r["gates"],
+                        "baseline": {"train": r["baseline"]["train"], "heldout": r["baseline"]["heldout"]},
+                        "candidate": {"train": r["candidate"]["train"], "heldout": r["candidate"]["heldout"]}}))?);
+                }
+            }
+            ProposalCmd::Generate { model } => {
+                let active = policy::active_version(&store)?;
+                let model = model.unwrap_or(policy::get(&store, &active)?.bg_model);
+                let pid = kernel::submit(&store, eval::optimizer_spec(&store, &model)?)?;
+                rt(store.clone())?.run_until_idle().await?;
+                report(&store, &pid, false, 0)?;
+            }
+            ProposalCmd::Evaluate { id, suite, reps } => {
+                let r = eval::evaluate_proposal(&store, provider(&cli.provider)?, &id, &suite, reps).await?;
+                println!("{}", serde_json::to_string_pretty(&r["gates"])?);
+            }
+            ProposalCmd::Approve { id, canary, force } => {
+                policy::approve(&store, &id, canary, force, "user")?;
+                match canary {
+                    Some(f) => println!("{id} active as canary for {:.0}% of new processes", f * 100.0),
+                    None => println!("{id} is now the active policy"),
+                }
+            }
+        },
+        Cmd::Maintain { force } => {
+            let cfg = ConsolidationConfig {
+                model: cli.bg_model.clone(),
+                min_changes: if force { 1 } else { 5 },
+                max_paragraphs: 40,
+            };
+            let r = maintenance::tick(&store, &cfg)?;
+            println!("{r}");
+            if let Some(pid) = r["consolidator"].as_str() {
+                rt(store.clone())?.run_until_idle().await?;
+                report(&store, pid, false, 0)?;
+            }
         }
         Cmd::Ps => print_ps(&store)?,
         Cmd::Log { id, kind } => {
@@ -145,7 +333,19 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Mem { cmd } => match cmd {
-            MemCmd::Search { query } => println!("{}", memory::format_paragraphs(&memory::search(&store, &query, 10)?)),
+            MemCmd::Search { query, mode } => {
+                let mode = mode.as_deref().and_then(graph::Mode::parse);
+                println!("{}", graph::retrieve(&store, &query, mode, 10)?.render());
+            }
+            MemCmd::Entity { name } => {
+                println!("{}", memory::format_paragraphs(&graph::mentions_of(&store, &acos::util::entity_id(&name))?))
+            }
+            MemCmd::Batches => {
+                for (b, origin, n, seq) in maintenance::batches(&store, 30)? {
+                    println!("{seq:>6} {b} {n:>3} op(s)  {origin}");
+                }
+            }
+            MemCmd::Undo { batch_id } => println!("undone by {}", maintenance::undo(&store, &batch_id)?),
             MemCmd::Recent => println!("{}", memory::format_paragraphs(&memory::recent(&store, 10)?)),
             MemCmd::Core => println!("{}", memory::core(&store)?),
         },
@@ -178,18 +378,49 @@ fn print_ps(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn report(store: &Store, pid: &str) -> Result<()> {
+fn report(store: &Store, pid: &str, as_json: bool, wall_ms: u64) -> Result<()> {
     let p = kernel::get_process(store, pid)?;
     let (_, _, status, result) = kernel::task_info(store, &p.task_id)?;
+    // Totals include every descendant process (children spawned by this one).
+    let all = kernel::list_processes(store, None)?;
+    let mut tree = vec![p.id.clone()];
+    let mut i = 0;
+    while i < tree.len() {
+        let cur = tree[i].clone();
+        tree.extend(all.iter().filter(|q| q.parent_id.as_deref() == Some(&cur)).map(|q| q.id.clone()));
+        i += 1;
+    }
+    let mut tot = kernel::Usage::default();
+    for q in all.iter().filter(|q| tree.contains(&q.id)) {
+        let u = &q.usage;
+        tot.llm_calls += u.llm_calls;
+        tot.tool_calls += u.tool_calls;
+        tot.reused_calls += u.reused_calls;
+        tot.tokens_in += u.tokens_in;
+        tot.tokens_out += u.tokens_out;
+        tot.cost_usd += u.cost_usd;
+    }
+    if as_json {
+        let v = json!({
+            "process_id": p.id, "state": p.state, "state_detail": p.state_detail, "model": p.model,
+            "answer": if status == "done" { result.clone() } else { None },
+            "wall_ms": wall_ms, "processes": tree.len(),
+            "llm_calls": tot.llm_calls, "tool_calls": tot.tool_calls, "reused_calls": tot.reused_calls,
+            "tokens_in": tot.tokens_in, "tokens_out": tot.tokens_out, "cost_usd": tot.cost_usd,
+        });
+        println!("{v}");
+        return Ok(());
+    }
     println!(
-        "state: {}{} | llm calls {} | tool calls {} (reused {}) | tokens {} | ${:.4}",
+        "state: {}{} | llm calls {} | tool calls {} (reused {}) | tokens {} | ${:.4} | {} process(es)",
         p.state,
         p.state_detail.map(|d| format!(" ({d})")).unwrap_or_default(),
-        p.usage.llm_calls,
-        p.usage.tool_calls,
-        p.usage.reused_calls,
-        p.usage.tokens_in + p.usage.tokens_out,
-        p.usage.cost_usd
+        tot.llm_calls,
+        tot.tool_calls,
+        tot.reused_calls,
+        tot.tokens_in + tot.tokens_out,
+        tot.cost_usd,
+        tree.len()
     );
     if status == "done" {
         println!("\n{}", result.unwrap_or_default());

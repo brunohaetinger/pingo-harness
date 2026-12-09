@@ -32,9 +32,13 @@ pub fn tool_definitions(p: &ProcessInfo) -> Vec<Value> {
     if p.has_tool("memory_search") {
         tools.push(def(
             "memory_search",
-            "Full-text search over persistent memory paragraphs (shared across processes and restarts).",
+            "Search persistent memory (shared across processes and restarts). Finds anchor paragraphs by \
+             keywords and entity names, then follows the knowledge graph. `mode` picks which relations matter: \
+             what (default for facts), why (follows causal links back to causes), when (chronological), \
+             who (entities and what involves them). Omit it to let the query wording decide.",
             json!({"type": "object", "properties": {
-                "query": {"type": "string"}, "limit": {"type": "integer"}
+                "query": {"type": "string"}, "limit": {"type": "integer"},
+                "mode": {"type": "string", "enum": ["what", "why", "when", "who"]}
             }, "required": ["query"]}),
         ));
     }
@@ -44,8 +48,12 @@ pub fn tool_definitions(p: &ProcessInfo) -> Vec<Value> {
             "Propose edits to persistent memory. Each op upserts or deletes a paragraph in a Markdown doc \
              (path like 'topics/<subject>.md'). Factual paragraphs (derived=false) MUST cite at least one \
              source: an event id shown as [task evt_...] or [receipt evt_...]. Derived paragraphs (summaries) \
-             must cite sources or link other paragraph ids. Use expected_version when editing. Optionally \
-             replace the always-loaded core memory with `core`. Edits are validated; invalid batches are rejected whole.",
+             must cite sources or link other paragraph ids. Write [[Name]] in text to mark an entity \
+             (person, project, tool) and [[p_...]] to link a paragraph; set `when` to the date the fact refers to. \
+             `relations` assert typed links between paragraph ids or entity ids (ent_<slug>): causal (from = cause, \
+             to = effect; needs evidence paragraph ids), contradicts (needs evidence), part_of, semantic, related. \
+             Use expected_version when editing. Optionally replace the always-loaded core memory with `core`. \
+             Edits are validated; an invalid batch is rejected whole.",
             json!({"type": "object", "properties": {
                 "ops": {"type": "array", "items": {"type": "object", "properties": {
                     "id": {"type": "string", "description": "existing paragraph id to update/delete; omit to create"},
@@ -55,10 +63,18 @@ pub fn tool_definitions(p: &ProcessInfo) -> Vec<Value> {
                     "sources": {"type": "array", "items": {"type": "string"}},
                     "links": {"type": "array", "items": {"type": "string"}},
                     "derived": {"type": "boolean"},
+                    "when": {"type": "string", "description": "YYYY, YYYY-MM or YYYY-MM-DD"},
                     "expected_version": {"type": "integer"},
                     "delete": {"type": "boolean"}
                 }}},
-                "core": {"type": "string"}
+                "core": {"type": "string"},
+                "relations": {"type": "array", "items": {"type": "object", "properties": {
+                    "from": {"type": "string"}, "to": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["causal", "contradicts", "part_of", "semantic", "related"]},
+                    "evidence": {"type": "array", "items": {"type": "string"}},
+                    "confidence": {"type": "number"},
+                    "id": {"type": "string"}, "delete": {"type": "boolean"}
+                }, "required": ["from", "to", "kind"]}}
             }}),
         ));
     }
@@ -89,6 +105,27 @@ pub fn tool_definitions(p: &ProcessInfo) -> Vec<Value> {
             "recv",
             "Receive the next message for you. If none is waiting, you are suspended until one arrives.",
             json!({"type": "object", "properties": {}}),
+        ));
+    }
+    if p.has_tool("eval_stats") {
+        tools.push(def(
+            "eval_stats",
+            "Aggregated evaluation records (success, calls, cost, latency per policy/model/task), the active \
+             policy, any canary, and existing proposals. Held-out results are never included.",
+            json!({"type": "object", "properties": {}}),
+        ));
+    }
+    if p.has_tool("propose_policy") {
+        tools.push(def(
+            "propose_policy",
+            "Propose a new runtime policy. Fields: default_model, routes [{contains: [keywords], model}], \
+             bg_model, reuse_enabled, retrieval_limit (1-25). Nothing else can be changed. The proposal is \
+             evaluated against the active policy on a benchmark; only the user can activate it.",
+            json!({"type": "object", "properties": {
+                "policy": {"type": "object"},
+                "hypothesis": {"type": "string", "description": "what should improve and why"},
+                "target": {"type": "string", "enum": ["cost", "calls", "latency"]}
+            }, "required": ["policy", "hypothesis", "target"]}),
         ));
     }
     tools.push(def(

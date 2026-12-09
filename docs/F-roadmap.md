@@ -52,17 +52,20 @@ Princípio: cada milestone entrega algo usável e testável; nada é construído
 - **Dependências:** M1–M2.
 - **Aceite:** dois processos rodam ao mesmo tempo com modelos diferentes; um envia mensagem e o outro recebe mesmo com restart entre envio e recebimento; filho não consegue capability que o pai não tem.
 
-### M6 — Índice multi-grafo · G
+### M6 — Índice multi-grafo · G  → **implementado** (`src/graph.rs`, `tests/graph.rs`)
 - **Componentes:** entidades e arestas tipadas, extração determinística (links, menções marcadas, âncoras temporais), arestas causais/semânticas via consolidação (validadas), roteador de consulta por tipo, travessia em beam limitada.
 - **Aceite:** em uma suite de perguntas "por que/quando/quem", o roteador melhora a fração de parágrafos relevantes recuperados vs. só FTS (medido, não suposto).
+- **Estado:** arestas determinísticas (links `[[p_…]]`, menções `[[Entidade]]`, `derived_from`) e afirmadas (causal/contradicts com evidência obrigatória, part_of, semantic, related) passam pelo validador; roteador por palavras-chave (what/why/when/who, PT e EN); beam de 2 saltos. Verificado num caso construído (pergunta "por que" cuja resposta só é alcançável pela aresta causal; FTS não acha). **Falta** a suíte de perguntas real para medir a melhoria em agregado.
 
-### M7 — Processos de background · M
+### M7 — Processos de background · M  → **implementado** (`src/maintenance.rs`, `tests/background.rs`)
 - **Componentes:** consolidator, deduplicação, mineração de EDG agendada, arquivamento; prioridades no scheduler.
 - **Aceite:** consolidação nunca bloqueia processo do usuário (latência p95 do passo não piora > X%); toda mudança passa pelo validador; desfazer lote funciona.
+- **Estado:** lotes com imagem `before` e `acos mem undo` (recusado se algo mudou depois); dedupe determinístico (`bg:dedupe`); consolidador = processo LLM de background com só `memory_search`/`memory_write` (sem core, shell, spawn), disparado por `serve` (a cada 60 s) ou `acos maintain`, sem se autodisparar; slot de background separado — teste mostra que um processo de usuário não espera. **Falta** arquivamento e mineração de EDG agendada (hoje a mineração roda ao fim de cada processo).
 
-### M8 — Avaliação e auto-melhoria · G
+### M8 — Avaliação e auto-melhoria · G  → **implementado** (`src/policy.rs`, `src/eval.rs`, `tests/selfimprove.rs`)
 - **Componentes:** `eval_records`, suites em `eval/`, runner pareado, propostas, gates, canário, rollback, `acos proposals`.
 - **Aceite:** uma proposta de roteamento de modelo é gerada, avaliada, aprovada e revertida ponta a ponta; o otimizador não consegue escrever em `config/` ativo (teste negativo).
+- **Estado:** política versionada por eventos com campos em lista branca (modelo padrão, rotas por palavra-chave, modelo de background, reuso, limite de recuperação — nada de prompts/ferramentas/capabilities); `--model auto`; `eval.recorded` por processo; suíte = `bench/tasks` + `heldout.txt`; cada braço roda num store descartável; 4 gates (held-out sem regressão, treino sem regressão, métrica-alvo melhora, negações não aumentam); aprovação só pela CLI (`--force` registrado), limite de 3 ativações/24 h, canário por fração, `promote`, `rollback`, rollback automático do canário por queda de sucesso. Otimizador só tem `eval_stats` e `propose_policy` e nunca vê resultados held-out. **Falta** rodar com modelo real e repetições suficientes para os gates terem significância.
 
 ### M9 — Hardening · M
 - Landlock além do bwrap, UI/API local de aprovação, vetores se M6 medir necessidade, provedores locais (Ollama/vLLM), cotas de disco, rotação/compactação do log com snapshots.

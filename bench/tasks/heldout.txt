@@ -1,0 +1,4 @@
+# Tasks used only to gate policy proposals (`acos proposals evaluate`).
+# The optimizer never sees results for these.
+pagination-bug
+rename-refactor
