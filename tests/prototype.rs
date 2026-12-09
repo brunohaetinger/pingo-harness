@@ -215,23 +215,27 @@ async fn r5_reuse_skips_inference_only_while_guards_hold() {
     assert_eq!(model.count(), 2);
     assert!(answer(&store, &p1).contains("3 data.txt"));
 
-    // Run 2: same family, unchanged workspace -> shell decision reused, 1 call.
+    // Run 2: same family, unchanged workspace -> shell decision reused; the
+    // whole source run was reusable and the final state matches, so the final
+    // answer is substituted too: 0 calls.
     let p2 = kernel::submit(&store, spec("Count lines in  data.txt", &e.ws)).unwrap();
     rt.run_until_idle().await.unwrap();
-    assert_eq!(model.count(), 3);
+    assert_eq!(model.count(), 2);
     let reused = store.events(Some(&p2), Some("exec.reused")).unwrap();
-    assert_eq!(reused.len(), 1);
+    assert_eq!(reused.len(), 2);
     let cert = &reused[0].payload["certificate"];
     assert_eq!(cert["skipped_llm_calls"], 1);
     assert!(store.event_exists(cert["receipt_event"].as_str().unwrap()).unwrap());
+    assert_eq!(reused[1].payload["certificate"]["kind"], "final_answer");
     assert_eq!(kernel::get_process(&store, &p2).unwrap().usage.reused_calls, 1);
-    assert!(answer(&store, &p2).contains("3 data.txt"));
+    assert_eq!(kernel::get_process(&store, &p2).unwrap().usage.llm_calls, 0);
+    assert_eq!(answer(&store, &p2), answer(&store, &p1));
 
     // Run 3: the file changed -> guard fails -> the model decides again.
     std::fs::write(e.ws.join("data.txt"), "a\nb\nc\nd\n").unwrap();
     let p3 = kernel::submit(&store, spec("count lines in data.txt", &e.ws)).unwrap();
     rt.run_until_idle().await.unwrap();
-    assert_eq!(model.count(), 5);
+    assert_eq!(model.count(), 4);
     let rej = store.events(Some(&p3), Some("exec.reuse_rejected")).unwrap();
     assert_eq!(rej[0].payload["reason"], "guard:pre_state");
     assert!(answer(&store, &p3).contains("4 data.txt"));
@@ -259,6 +263,27 @@ async fn r5b_reuse_deviation_returns_control_to_model() {
     assert_eq!(store.events(Some(&p2), Some("exec.reuse_deviation")).unwrap().len(), 1);
     assert!(store.events(Some(&p2), Some("exec.reused")).unwrap().is_empty());
     assert!(answer(&store, &p2).contains("[deviation from recorded outcome]"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r5c_final_answer_is_not_substituted_after_a_non_reusable_action() {
+    let e = env();
+    let store = Store::open(&e.home).unwrap();
+    let model = Arc::new(MockProvider::new(|req| match script::tool_results(req).len() {
+        0 => script::call("shell", json!({"cmd": "echo hello"})),
+        1 => script::call("send", json!({"to": "proc_nobody", "message": "hi"})),
+        _ => script::finish("sent"),
+    }));
+    let rt = Runtime::new(store.clone(), model.clone());
+    kernel::submit(&store, spec("greet", &e.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    let first = model.count();
+    let p2 = kernel::submit(&store, spec("greet", &e.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    // The shell step is reused, but the model must still decide what follows.
+    assert_eq!(store.events(Some(&p2), Some("exec.reused")).unwrap().len(), 1);
+    assert!(model.count() > first);
+    assert!(kernel::get_process(&store, &p2).unwrap().usage.llm_calls >= 1);
 }
 
 // ---------------------------------------------------------------- 6. recovery after interruption

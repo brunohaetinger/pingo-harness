@@ -1,7 +1,7 @@
 # Benchmark: ACOS vs. omp vs. Claude Code
 
 Small, reproducible comparison on offline coding and data tasks with automatic pass/fail checks.
-Nothing here has been run against real models yet except the adapter smoke tests described below.
+First real run: [RESULTS-2026-12-09.md](RESULTS-2026-12-09.md). The adapters were verified with `probe.sh` on omp 19.4.9 and Claude Code 2.1.326 (via OpenRouter).
 
 ## Tasks
 

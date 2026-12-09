@@ -78,6 +78,8 @@ pub struct LlmRequest {
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Prompt tokens served from the provider's prompt cache (subset of prompt_tokens).
+    pub cached_tokens: u64,
     pub cost_usd: f64,
 }
 
@@ -130,7 +132,7 @@ impl LlmProvider for OpenRouter {
         Box::pin(async move {
             let body = json!({
                 "model": req.model,
-                "messages": req.messages,
+                "messages": wire_messages(&req.model, &req.messages),
                 "tools": req.tools,
                 "tool_choice": "auto",
                 "usage": {"include": true},
@@ -176,6 +178,7 @@ impl LlmProvider for OpenRouter {
                 let usage = TokenUsage {
                     prompt_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
                     completion_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+                    cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
                     cost_usd: u["cost"].as_f64().unwrap_or(0.0),
                 };
                 return Ok(LlmResponse { message, usage });
@@ -183,6 +186,42 @@ impl LlmProvider for OpenRouter {
             Err(last_err)
         })
     }
+}
+
+/// Models whose providers need explicit cache breakpoints. Others (OpenAI,
+/// DeepSeek, Gemini 2.5+) cache prefixes automatically or not at all.
+fn needs_cache_breakpoints(model: &str) -> bool {
+    model.starts_with("anthropic/")
+}
+
+/// Serialize messages for the wire. For Anthropic models, mark two prompt-cache
+/// breakpoints: the system prompt (caching tools + system) and the last message
+/// (caching the whole transcript so far, which the next turn extends). The
+/// transcript is append-only, so each turn reads the previous turn's prefix.
+pub fn wire_messages(model: &str, messages: &[ChatMessage]) -> Value {
+    let mut out: Vec<Value> = messages.iter().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)).collect();
+    if !needs_cache_breakpoints(model) {
+        return Value::Array(out);
+    }
+    let mark = |m: &mut Value| {
+        if let Some(text) = m["content"].as_str().filter(|t| !t.is_empty()).map(str::to_string) {
+            m["content"] = json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]);
+        }
+    };
+    if let Some(i) = out.iter().position(|m| m["role"] == "system") {
+        mark(&mut out[i]);
+    }
+    // The runtime appends a fresh [meter] line each turn that is not kept in the
+    // transcript; a breakpoint on it would never be read back. Mark the last
+    // message that the next turn will still have.
+    let mut last = out.len().saturating_sub(1);
+    if last > 0 && out[last]["content"].as_str().is_some_and(|c| c.starts_with("[meter]")) {
+        last -= 1;
+    }
+    if last > 0 {
+        mark(&mut out[last]);
+    }
+    Value::Array(out)
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -228,7 +267,7 @@ impl LlmProvider for MockProvider {
             let chars: usize = req.messages.iter().map(|m| m.content.as_deref().map_or(0, str::len)).sum();
             Ok(LlmResponse {
                 message,
-                usage: TokenUsage { prompt_tokens: (chars / 4) as u64, completion_tokens: 10, cost_usd: 0.0 },
+                usage: TokenUsage { prompt_tokens: (chars / 4) as u64, completion_tokens: 10, cached_tokens: 0, cost_usd: 0.0 },
             })
         })
     }
@@ -249,5 +288,30 @@ pub mod script {
     }
     pub fn finish(answer: &str) -> ChatMessage {
         call("finish", json!({"answer": answer}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_breakpoints_only_for_anthropic_on_system_and_last_message() {
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("objective"),
+            ChatMessage::assistant(None, vec![tool_call("c1", "shell", json!({"cmd": "ls"}))]),
+            ChatMessage::tool("c1", "out"),
+            ChatMessage::user("[meter] turn 2"),
+        ];
+        let w = wire_messages("anthropic/claude-sonnet-5.5", &msgs);
+        assert_eq!(w[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(w[1]["content"], "objective");
+        assert!(w[2].get("content").is_none(), "assistant tool-call message untouched");
+        assert_eq!(w[3]["content"][0]["text"], "out");
+        assert_eq!(w[3]["tool_call_id"], "c1");
+        assert_eq!(w[4]["content"], "[meter] turn 2", "the transient meter line is not a breakpoint");
+        let plain = wire_messages("openai/gpt-5", &msgs);
+        assert_eq!(plain, serde_json::to_value(&msgs).unwrap());
     }
 }

@@ -14,7 +14,7 @@ HARNESSES=acos,claude,omp TASKS="" REPS=3 MODE=fresh TIMEOUT=600
 while getopts "H:t:n:m:T:" o; do
   case $o in H) HARNESSES=$OPTARG;; t) TASKS=$OPTARG;; n) REPS=$OPTARG;; m) MODE=$OPTARG;; T) TIMEOUT=$OPTARG;; *) exit 2;; esac
 done
-[ -z "$TASKS" ] && TASKS=$(ls "$BENCH_DIR/tasks" | paste -sd, -)
+[ -z "$TASKS" ] && TASKS=$(for d in "$BENCH_DIR"/tasks/*/; do [ -f "$d/check.sh" ] && basename "$d"; done | paste -sd, -)
 IFS=, read -ra HS <<<"$HARNESSES"; IFS=, read -ra TS <<<"$TASKS"
 [[ " ${HS[*]} " == *" acos "* ]] && { [ -x "$ACOS_BIN" ] || (cd "$REPO_DIR" && cargo build --release -q); }
 

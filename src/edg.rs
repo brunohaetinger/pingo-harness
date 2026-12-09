@@ -97,8 +97,26 @@ pub fn mine(store: &Store, process_id: &str, family: &str) -> Result<Option<NewE
     if nodes.is_empty() {
         return Ok(None);
     }
+    // When every action of the run was reusable, the final model request is a
+    // pure function of the objective and those outputs: record the answer so a
+    // run that reproduces them exactly can skip that request too.
+    let final_answer = if nodes.len() == receipts.len() {
+        let answer = store
+            .events(Some(process_id), Some("task.completed"))?
+            .last()
+            .and_then(|e| e.payload["result"].as_str().map(str::to_string));
+        answer.map(|a| {
+            json!({"answer": a, "after_nodes": nodes.len(),
+                   "post_state": receipts.last().map(|r| r.payload["post_state"].clone()).unwrap_or(Value::Null)})
+        })
+    } else {
+        None
+    };
     let active = active_nodes(store, family)?;
-    if active.len() == nodes.len() && active.iter().zip(&nodes).all(|(a, b)| a.same_decision(b)) {
+    if active.len() == nodes.len()
+        && active.iter().zip(&nodes).all(|(a, b)| a.same_decision(b))
+        && (final_answer.is_none() || active_final(store, family)?.is_some())
+    {
         return Ok(None);
     }
     let version = latest_version(store, family)? + 1;
@@ -106,6 +124,18 @@ pub fn mine(store: &Store, process_id: &str, family: &str) -> Result<Option<NewE
         Some(process_id),
         "edg.version",
         json!({"graph_id": new_id("edg"), "family": family, "version": version,
-               "source_process": process_id, "nodes": nodes}),
+               "source_process": process_id, "nodes": nodes, "final": final_answer}),
     )))
+}
+
+/// The recorded final answer of the active EDG version of a family, if its
+/// source run consisted only of reusable actions.
+pub fn active_final(store: &Store, family: &str) -> Result<Option<Value>> {
+    Ok(store
+        .events(None, Some("edg.version"))?
+        .into_iter()
+        .rev()
+        .find(|e| e.payload["family"] == family)
+        .map(|e| e.payload["final"].clone())
+        .filter(|f| !f.is_null()))
 }

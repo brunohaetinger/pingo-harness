@@ -397,6 +397,7 @@ fn report(store: &Store, pid: &str, as_json: bool, wall_ms: u64) -> Result<()> {
         tot.tool_calls += u.tool_calls;
         tot.reused_calls += u.reused_calls;
         tot.tokens_in += u.tokens_in;
+        tot.tokens_cached += u.tokens_cached;
         tot.tokens_out += u.tokens_out;
         tot.cost_usd += u.cost_usd;
     }
@@ -406,7 +407,7 @@ fn report(store: &Store, pid: &str, as_json: bool, wall_ms: u64) -> Result<()> {
             "answer": if status == "done" { result.clone() } else { None },
             "wall_ms": wall_ms, "processes": tree.len(),
             "llm_calls": tot.llm_calls, "tool_calls": tot.tool_calls, "reused_calls": tot.reused_calls,
-            "tokens_in": tot.tokens_in, "tokens_out": tot.tokens_out, "cost_usd": tot.cost_usd,
+            "tokens_in": tot.tokens_in, "tokens_cached": tot.tokens_cached, "tokens_out": tot.tokens_out, "cost_usd": tot.cost_usd,
         });
         println!("{v}");
         return Ok(());

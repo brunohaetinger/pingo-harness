@@ -193,8 +193,11 @@ impl Runtime {
         }
 
         // Guarded reuse of previously resolved decisions, before any inference.
-        if transcript.len() == 2 && crate::policy::get(&self.store, &p.policy)?.reuse_enabled {
-            self.try_reuse(pid, &mut transcript).await?;
+        if transcript.len() == 2
+            && crate::policy::get(&self.store, &p.policy)?.reuse_enabled
+            && self.try_reuse(pid, &mut transcript).await?
+        {
+            return Ok(());
         }
 
         let mut turn = 0u32;
@@ -241,7 +244,8 @@ impl Runtime {
                     Some(pid),
                     "budget.charged",
                     json!({"llm_calls": 1, "tokens_in": resp.usage.prompt_tokens,
-                           "tokens_out": resp.usage.completion_tokens, "cost_usd": resp.usage.cost_usd}),
+                           "tokens_out": resp.usage.completion_tokens, "tokens_cached": resp.usage.cached_tokens,
+                           "cost_usd": resp.usage.cost_usd}),
                 ),
             ])?;
             transcript.push(msg.clone());
@@ -322,16 +326,18 @@ impl Runtime {
     }
 
     /// Replay the active EDG for this task family while guards hold.
-    async fn try_reuse(&self, pid: &str, transcript: &mut Vec<ChatMessage>) -> Result<()> {
+    /// Returns true if the process was finished by reuse (certified final answer).
+    async fn try_reuse(&self, pid: &str, transcript: &mut Vec<ChatMessage>) -> Result<bool> {
         let p = kernel::get_process(&self.store, pid)?;
         if !self.store.events(Some(pid), Some("exec.reuse_attempt"))?.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let (_, family, _, _) = kernel::task_info(&self.store, &p.task_id)?;
         let nodes = edg::active_nodes(&self.store, &family)?;
         if nodes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let n_nodes = nodes.len();
         self.store.commit_one(NewEvent::new(
             Some(pid),
             "exec.reuse_attempt",
@@ -356,7 +362,7 @@ impl Runtime {
                     "exec.reuse_rejected",
                     json!({"edg_node": node.id, "reason": reason}),
                 ))?;
-                return Ok(());
+                return Ok(false);
             }
             let call = tool_call(&new_id("reuse"), &node.tool, node.args.clone());
             self.store.commit(vec![
@@ -413,11 +419,36 @@ impl Runtime {
             transcript.push(result);
             if !matches {
                 self.log(pid, format!("reuse deviation at step {}; returning control to the model", node.step));
-                return Ok(());
+                return Ok(false);
             }
             self.log(pid, format!("reused step {} ({}) without inference", node.step, node.tool));
         }
-        Ok(())
+        // Every recorded action was reproduced with identical outputs. If the
+        // source run did nothing else and the workspace ends in the same state,
+        // the final model request would be the same one: substitute its answer.
+        let Some(fin) = edg::active_final(&self.store, &family)? else { return Ok(false) };
+        let p = kernel::get_process(&self.store, pid)?;
+        let post = workspace_hash(&p.workspace);
+        if fin["after_nodes"].as_u64() != Some(n_nodes as u64) || fin["post_state"].as_str() != Some(post.as_str()) {
+            self.store.commit_one(NewEvent::new(
+                Some(pid),
+                "exec.reuse_rejected",
+                json!({"edg_node": "final", "reason": "guard:post_state"}),
+            ))?;
+            return Ok(false);
+        }
+        let answer = fin["answer"].as_str().unwrap_or("").to_string();
+        self.store.commit_one(NewEvent::new(
+            Some(pid),
+            "exec.reused",
+            json!({"edg_node": "final", "certificate": {
+                "id": new_id("cert"), "kind": "final_answer", "skipped_llm_calls": 1,
+                "guards_checked": {"post_state": post, "after_nodes": n_nodes},
+                "answer_hash": crate::util::hash_hex(answer.as_bytes())}}),
+        ))?;
+        self.log(pid, "final answer substituted from a certified identical run");
+        self.finalize(pid, &answer)?;
+        Ok(true)
     }
 
     fn pre_state(&self, p: &ProcessInfo, tool: &str) -> Result<String> {

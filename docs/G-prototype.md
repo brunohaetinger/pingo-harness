@@ -64,6 +64,8 @@ Sem chave: `--provider demo` usa um modelo roteirizado offline (olha o diretóri
 | 7 | IPC durável | Mensagem enviada a um processo em espera sobrevive a reinício | `message_survives_restart_between_send_and_receive` |
 | 3 | Render reproduzível | Apagar `memory/` e reconstruir do log dá arquivos idênticos | `rendered_memory_is_reproducible_from_the_log` |
 | — | Suspensão externa | `suspend` para processos prontos e em execução | `external_suspend_stops_ready_and_running_processes` |
+| 5 | Resposta final certificada | Execução original só com ações reutilizáveis + mesmo estado final: resposta reaplicada com certificado `final_answer`, 0 chamadas; com ação não reutilizável, o modelo decide | `r5_reuse_skips_inference_only_while_guards_hold`, `r5c_final_answer_is_not_substituted_after_a_non_reusable_action` |
+| — | Cache de prompt | Breakpoints no prompt de sistema e na última mensagem estável (não na linha `[meter]` transitória), só para modelos Anthropic | `cache_breakpoints_only_for_anthropic_on_system_and_last_message` |
 | — | Budget de filhos | Reservado do pai no `spawn`, sobra devolvida ao terminar | `child_budget_is_reserved_from_parent_and_unused_part_returned` |
 | M6 | Pergunta "por que" | Resposta só alcançável por aresta causal: FTS não acha, o grafo acha | `why_question_finds_cause_that_text_search_misses` |
 | M6 | Entidades e tempo | `[[Atlas]]` liga parágrafos; modo when ordena por `when` | `entity_mentions_connect_paragraphs_and_when_orders_chronologically` |
@@ -89,7 +91,8 @@ cargo test
 | Guard de shell = hash do workspace inteiro | Conservador: qualquer mudança no workspace invalida o reuso; caro em workspaces enormes | M4+: leituras declaradas/observadas por arquivo |
 | Família de tarefas = objetivo normalizado idêntico + mesmo workspace | Reuso só para repetições literais | Aberto (classificador de família avaliado) |
 | EDG = prefixo de ações reutilizáveis (shell, memory_search) | Não reutiliza depois da primeira ação com efeito em memória/IPC | Aberto |
-| A resposta final sempre passa pelo modelo | No máximo as chamadas de "decidir ação" são economizadas | Aberto |
+| A resposta final só é substituída quando a execução original foi inteira reutilizável (só `shell`/`memory_search`) e o estado final do workspace bate | Execuções com escrita de memória, IPC ou `spawn` ainda pagam a chamada final | Aberto |
+| Cache de prompt só com breakpoints explícitos para `anthropic/*` | Outros provedores dependem do cache automático deles | — |
 | Validação e commit de memória não são uma única transação | Corrida rara entre dois escritores; `expected_version` mitiga; undo checa versões | M9 |
 | Budget do filho reservado do pai, mas só devolvido quando o filho termina com sucesso | Filho falho/suspenso mantém a reserva presa | M9 |
 | Edições humanas em `memory/*.md` não são reimportadas | Os arquivos são somente leitura na prática | M6 |

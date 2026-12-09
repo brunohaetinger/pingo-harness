@@ -29,7 +29,10 @@ pub fn task_fingerprint(goal: &str, workspace: &Path) -> String {
     h.finalize().to_hex().to_string()
 }
 
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".acos"];
+/// Not part of workspace state: VCS metadata, build outputs and interpreter
+/// caches. Python's .pyc files embed the source mtime, so including them would
+/// make two runs that produce identical code look different.
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".acos", "__pycache__", ".pytest_cache", ".mypy_cache"];
 
 /// Content hash of a whole workspace (paths + file contents). This is the
 /// conservative MVP guard for shell actions: a resolved shell decision is only
@@ -81,4 +84,21 @@ pub fn entity_id(name: &str) -> String {
         }
     }
     format!("ent_{}", slug.trim_matches('-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_hash_ignores_interpreter_caches() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.py"), "x = 1\n").unwrap();
+        let h = workspace_hash(d.path());
+        std::fs::create_dir(d.path().join("__pycache__")).unwrap();
+        std::fs::write(d.path().join("__pycache__/a.cpython-313.pyc"), "mtime-dependent").unwrap();
+        assert_eq!(workspace_hash(d.path()), h);
+        std::fs::write(d.path().join("a.py"), "x = 2\n").unwrap();
+        assert_ne!(workspace_hash(d.path()), h);
+    }
 }

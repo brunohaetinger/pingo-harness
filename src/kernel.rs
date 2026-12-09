@@ -57,6 +57,8 @@ pub struct Usage {
     pub reused_calls: u64,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    #[serde(default)]
+    pub tokens_cached: u64,
     pub cost_usd: f64,
     pub children: u64,
 }
