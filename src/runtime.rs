@@ -1,0 +1,654 @@
+//! Cognitive runtime: the scheduler and the per-process model-directed loop.
+//!
+//! The loop is deliberately minimal (Freehand-style): the model sees a short
+//! description of the runtime, its tools, its memory and a budget meter, and
+//! decides everything else. The runtime records every step as events, enforces
+//! capabilities and budgets, and offers guarded reuse of resolved decisions.
+
+use crate::edg;
+use crate::gateway::{self, clip};
+use crate::kernel::{self, state_event, ProcSpec, ProcessInfo};
+use crate::llm::{tool_call, ChatMessage, LlmProvider, LlmRequest, ToolCall};
+use crate::memory::{self, WriteRequest};
+use crate::store::{NewEvent, Store};
+use crate::util::{new_id, workspace_hash};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+const OUTPUT_CLIP: usize = 16_000;
+
+pub const SYSTEM_PROMPT: &str = "You are a cognitive process running inside ACOS, a persistent runtime for autonomous agents. \
+You decide how to approach your objective; nothing about your workflow is prescribed. \
+Everything you do is recorded in an event log and survives restarts. \
+Tool results start with a receipt id like [receipt evt_...]; your objective message carries a [task evt_...] id. \
+Memory is shared with other processes and persists: search it before redoing work, and record durable, reusable findings \
+with memory_write (factual paragraphs must cite those evt ids as sources). \
+The shell is sandboxed: your workspace is writable, the rest of the filesystem is read-only, and there is no network. \
+A [meter] line shows your remaining budget; if it runs out you are suspended. \
+Call finish with your answer when the objective is met.";
+
+enum Flow {
+    Continue(ChatMessage),
+    Finish(String),
+    Wait,
+}
+
+struct ExecOutcome {
+    exit_code: i32,
+    output: String,
+    output_hash: String,
+    pre_state: String,
+    post_state: String,
+    sandbox: &'static str,
+    duration_ms: u64,
+    extra: Vec<NewEvent>,
+    render_memory: bool,
+}
+
+impl ExecOutcome {
+    fn simple(exit_code: i32, output: String) -> Self {
+        ExecOutcome {
+            exit_code,
+            output_hash: crate::util::hash_hex(output.as_bytes()),
+            output,
+            pre_state: String::new(),
+            post_state: String::new(),
+            sandbox: "n/a",
+            duration_ms: 0,
+            extra: vec![],
+            render_memory: false,
+        }
+    }
+}
+
+pub struct Runtime {
+    pub store: Arc<Store>,
+    pub llm: Arc<dyn LlmProvider>,
+    pub max_concurrency: usize,
+    pub verbose: bool,
+    notify: Notify,
+}
+
+impl Runtime {
+    pub fn new(store: Arc<Store>, llm: Arc<dyn LlmProvider>) -> Arc<Self> {
+        Arc::new(Runtime { store, llm, max_concurrency: 4, verbose: false, notify: Notify::new() })
+    }
+
+    pub fn with(store: Arc<Store>, llm: Arc<dyn LlmProvider>, max_concurrency: usize, verbose: bool) -> Arc<Self> {
+        Arc::new(Runtime { store, llm, max_concurrency, verbose, notify: Notify::new() })
+    }
+
+    fn log(&self, pid: &str, msg: impl AsRef<str>) {
+        if self.verbose {
+            let short = &pid[pid.len().saturating_sub(6)..];
+            eprintln!("[{short}] {}", msg.as_ref());
+        }
+    }
+
+    /// Scheduler: run every Ready process (up to `max_concurrency` at once)
+    /// until nothing is runnable. Waiting/suspended processes stay persisted.
+    pub async fn run_until_idle(self: &Arc<Self>) -> Result<()> {
+        for pid in kernel::recover(&self.store)? {
+            self.log(&pid, "recovered after interruption");
+        }
+        let mut set: JoinSet<Result<()>> = JoinSet::new();
+        let mut running: HashMap<tokio::task::Id, String> = HashMap::new();
+        loop {
+            let busy: HashSet<String> = running.values().cloned().collect();
+            for p in kernel::list_processes(&self.store, Some("ready"))? {
+                if running.len() >= self.max_concurrency {
+                    break;
+                }
+                if busy.contains(&p.id) {
+                    continue;
+                }
+                let rt = self.clone();
+                let pid = p.id.clone();
+                let h = set.spawn(async move { rt.run_process(&pid).await });
+                running.insert(h.id(), p.id);
+            }
+            if set.is_empty() {
+                return Ok(());
+            }
+            tokio::select! {
+                res = set.join_next_with_id() => {
+                    let (tid, outcome) = match res {
+                        Some(Ok((tid, r))) => (tid, r),
+                        Some(Err(je)) => (je.id(), Err(anyhow!("process task panicked: {je}"))),
+                        None => continue,
+                    };
+                    if let Some(pid) = running.remove(&tid) {
+                        if let Err(e) = outcome {
+                            self.log(&pid, format!("failed: {e:#}"));
+                            self.store.commit(vec![
+                                NewEvent::new(Some(&pid), "proc.error", json!({"error": format!("{e:#}")})),
+                                state_event(&pid, "failed", Some(&format!("{e:#}"))),
+                            ])?;
+                        }
+                    }
+                }
+                _ = self.notify.notified() => {}
+            }
+        }
+    }
+
+    /// Long-running daemon mode: keep scheduling as work appears.
+    pub async fn serve(self: &Arc<Self>, poll: std::time::Duration) -> Result<()> {
+        loop {
+            self.run_until_idle().await?;
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    pub fn transcript(&self, pid: &str) -> Result<Vec<ChatMessage>> {
+        Ok(self
+            .store
+            .events(Some(pid), Some("ctx.message"))?
+            .into_iter()
+            .filter_map(|e| serde_json::from_value(e.payload["message"].clone()).ok())
+            .collect())
+    }
+
+    fn ctx(pid: &str, m: &ChatMessage) -> NewEvent {
+        NewEvent::new(Some(pid), "ctx.message", json!({"message": m}))
+    }
+
+    async fn run_process(self: &Arc<Self>, pid: &str) -> Result<()> {
+        let p = kernel::get_process(&self.store, pid)?;
+        if p.state != "ready" {
+            return Ok(());
+        }
+        self.store.commit_one(state_event(pid, "running", None))?;
+        let mut transcript = self.transcript(pid)?;
+        if transcript.is_empty() {
+            transcript = self.initial_context(&p)?;
+            let evs = transcript.iter().map(|m| Self::ctx(pid, m)).collect();
+            self.store.commit(evs)?;
+        }
+
+        // Tool calls decided before an interruption but never answered.
+        match self.handle_pending(pid, &mut transcript).await? {
+            Some(Flow::Finish(a)) => return self.finalize(pid, &a),
+            Some(Flow::Wait) => return self.wait(pid),
+            _ => {}
+        }
+
+        // Guarded reuse of previously resolved decisions, before any inference.
+        if transcript.len() == 2 {
+            self.try_reuse(pid, &mut transcript).await?;
+        }
+
+        let mut turn = 0u32;
+        loop {
+            turn += 1;
+            let p = kernel::get_process(&self.store, pid)?;
+            if let Some(dim) = p.exhausted(true) {
+                self.log(pid, format!("suspended: budget {dim} exhausted"));
+                self.store.commit(vec![
+                    NewEvent::new(Some(pid), "budget.exhausted", json!({"dimension": dim})),
+                    state_event(pid, "suspended", Some(&format!("budget:{dim}"))),
+                ])?;
+                return Ok(());
+            }
+            let mut messages = transcript.clone();
+            messages.push(ChatMessage::user(meter(&p, turn)));
+            self.store.commit_one(NewEvent::new(
+                Some(pid),
+                "llm.request",
+                json!({"model": p.model, "provider": self.llm.name(), "messages": messages.len()}),
+            ))?;
+            let req = LlmRequest { model: p.model.clone(), messages, tools: gateway::tool_definitions(&p) };
+            let resp = match self.llm.complete(req).await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.log(pid, format!("LLM error, suspending: {e:#}"));
+                    self.store.commit(vec![
+                        NewEvent::new(Some(pid), "llm.error", json!({"error": format!("{e:#}")})),
+                        state_event(pid, "suspended", Some("llm_error")),
+                    ])?;
+                    return Ok(());
+                }
+            };
+            let msg = resp.message;
+            self.store.commit(vec![
+                NewEvent::new(Some(pid), "llm.response", json!({"usage": resp.usage, "tool_calls": msg.calls().len()})),
+                Self::ctx(pid, &msg),
+                NewEvent::new(
+                    Some(pid),
+                    "budget.charged",
+                    json!({"llm_calls": 1, "tokens_in": resp.usage.prompt_tokens,
+                           "tokens_out": resp.usage.completion_tokens, "cost_usd": resp.usage.cost_usd}),
+                ),
+            ])?;
+            transcript.push(msg.clone());
+            if msg.calls().is_empty() {
+                return self.finalize(pid, msg.content.as_deref().unwrap_or(""));
+            }
+            for call in msg.calls() {
+                match self.dispatch(pid, call).await? {
+                    Flow::Continue(m) => transcript.push(m),
+                    Flow::Finish(a) => return self.finalize(pid, &a),
+                    Flow::Wait => return self.wait(pid),
+                }
+            }
+        }
+    }
+
+    fn initial_context(&self, p: &ProcessInfo) -> Result<Vec<ChatMessage>> {
+        let anchor = self
+            .store
+            .events(Some(&p.id), Some("proc.created"))?
+            .first()
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        let core = memory::core(&self.store)?;
+        let recent = memory::recent(&self.store, 5)?;
+        let related = memory::search(&self.store, &p.objective, 5)?;
+        let mut u = format!("[task {anchor}] Objective: {}\n\nYour process id: {}", p.objective, p.id);
+        if let Some(parent) = &p.parent_id {
+            u.push_str(&format!(" (child of {parent}; your final answer is sent to it)"));
+        }
+        u.push_str(&format!("\nWorkspace: {}", p.workspace.display()));
+        u.push_str(&format!("\n\n## Core memory\n{}", if core.is_empty() { "(empty)".into() } else { core }));
+        u.push_str(&format!("\n\n## Recent memory\n{}", memory::format_paragraphs(&recent)));
+        u.push_str(&format!("\n\n## Memory related to the objective\n{}", memory::format_paragraphs(&related)));
+        Ok(vec![ChatMessage::system(SYSTEM_PROMPT), ChatMessage::user(u)])
+    }
+
+    /// Answer tool calls left pending by an interruption. A call whose intent was
+    /// recorded but whose receipt was not has an unknown outcome: the model is
+    /// told so instead of the runtime blindly repeating a side effect.
+    async fn handle_pending(&self, pid: &str, transcript: &mut Vec<ChatMessage>) -> Result<Option<Flow>> {
+        let Some(i) = transcript.iter().rposition(|m| m.role == "assistant") else { return Ok(None) };
+        let answered: HashSet<String> =
+            transcript[i + 1..].iter().filter_map(|m| m.tool_call_id.clone()).collect();
+        let pending: Vec<ToolCall> =
+            transcript[i].calls().iter().filter(|c| !answered.contains(&c.id)).cloned().collect();
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let intents: HashSet<String> = self
+            .store
+            .events(Some(pid), Some("exec.intent"))?
+            .iter()
+            .filter_map(|e| e.payload["call_id"].as_str().map(str::to_string))
+            .collect();
+        for call in pending {
+            let idempotent = call.function.name == "memory_search";
+            if intents.contains(&call.id) && !idempotent {
+                let m = ChatMessage::tool(
+                    &call.id,
+                    "[outcome unknown] The runtime was interrupted while this action was executing. \
+                     Its effects may or may not have happened: inspect the state before repeating it.",
+                );
+                self.store.commit(vec![
+                    NewEvent::new(Some(pid), "exec.unknown_outcome", json!({"call_id": call.id})),
+                    Self::ctx(pid, &m),
+                ])?;
+                transcript.push(m);
+                continue;
+            }
+            match self.dispatch(pid, &call).await? {
+                Flow::Continue(m) => transcript.push(m),
+                other => return Ok(Some(other)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Replay the active EDG for this task family while guards hold.
+    async fn try_reuse(&self, pid: &str, transcript: &mut Vec<ChatMessage>) -> Result<()> {
+        let p = kernel::get_process(&self.store, pid)?;
+        if !self.store.events(Some(pid), Some("exec.reuse_attempt"))?.is_empty() {
+            return Ok(());
+        }
+        let (_, family, _, _) = kernel::task_info(&self.store, &p.task_id)?;
+        let nodes = edg::active_nodes(&self.store, &family)?;
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        self.store.commit_one(NewEvent::new(
+            Some(pid),
+            "exec.reuse_attempt",
+            json!({"family": family, "nodes": nodes.len()}),
+        ))?;
+        for node in nodes {
+            let p = kernel::get_process(&self.store, pid)?;
+            let current = self.pre_state(&p, &node.tool)?;
+            let reject = if !p.has_tool(&node.tool) {
+                Some("capability")
+            } else if p.exhausted(false).is_some() {
+                Some("budget")
+            } else if current != node.guards.pre_state {
+                Some("guard:pre_state")
+            } else {
+                None
+            };
+            if let Some(reason) = reject {
+                self.log(pid, format!("reuse stopped at step {}: {reason}", node.step));
+                self.store.commit_one(NewEvent::new(
+                    Some(pid),
+                    "exec.reuse_rejected",
+                    json!({"edg_node": node.id, "reason": reason}),
+                ))?;
+                return Ok(());
+            }
+            let call = tool_call(&new_id("reuse"), &node.tool, node.args.clone());
+            self.store.commit(vec![
+                NewEvent::new(
+                    Some(pid),
+                    "exec.intent",
+                    json!({"call_id": call.id, "tool": node.tool, "args": node.args, "origin": "reuse", "edg_node": node.id}),
+                ),
+                NewEvent::new(Some(pid), "exec.decision", json!({"call_id": call.id, "allowed": true, "by": "guards"})),
+            ])?;
+            let out = self.execute(&p, &node.tool, &node.args).await?;
+            let matches = out.exit_code == node.expected.exit_code && out.output_hash == node.expected.output_hash;
+            let receipt = self.receipt_event(pid, &call, &node.args, &out, "reuse");
+            let note = if matches { format!("[reused {}]", node.id) } else { "[deviation from recorded outcome]".into() };
+            let assistant = ChatMessage::assistant(
+                Some("(runtime) Re-applying a previously resolved decision whose guards still hold.".into()),
+                vec![call.clone()],
+            );
+            let result = ChatMessage::tool(&call.id, tool_text(&receipt.id, &out, Some(&note)));
+            let mut evs = vec![
+                NewEvent::new(
+                    Some(pid),
+                    "exec.finished",
+                    json!({"call_id": call.id, "exit_code": out.exit_code, "duration_ms": out.duration_ms}),
+                ),
+                receipt.clone(),
+            ];
+            if matches {
+                evs.push(NewEvent::new(
+                    Some(pid),
+                    "exec.reused",
+                    json!({"edg_node": node.id, "certificate": {
+                        "id": new_id("cert"), "receipt_event": receipt.id, "skipped_llm_calls": 1,
+                        "guards_checked": node.guards, "expected": node.expected}}),
+                ));
+            } else {
+                evs.push(NewEvent::new(
+                    Some(pid),
+                    "exec.reuse_deviation",
+                    json!({"edg_node": node.id, "expected": node.expected,
+                           "actual": {"exit_code": out.exit_code, "output_hash": out.output_hash}}),
+                ));
+            }
+            evs.push(Self::ctx(pid, &assistant));
+            evs.push(Self::ctx(pid, &result));
+            evs.push(NewEvent::new(
+                Some(pid),
+                "budget.charged",
+                json!({"tool_calls": 1, "reused_calls": if matches { 1 } else { 0 }}),
+            ));
+            evs.extend(out.extra);
+            self.store.commit(evs)?;
+            transcript.push(assistant);
+            transcript.push(result);
+            if !matches {
+                self.log(pid, format!("reuse deviation at step {}; returning control to the model", node.step));
+                return Ok(());
+            }
+            self.log(pid, format!("reused step {} ({}) without inference", node.step, node.tool));
+        }
+        Ok(())
+    }
+
+    fn pre_state(&self, p: &ProcessInfo, tool: &str) -> Result<String> {
+        Ok(match tool {
+            "shell" => workspace_hash(&p.workspace),
+            "memory_search" => format!("mem:{}", memory::mem_rev(&self.store)?),
+            _ => String::new(),
+        })
+    }
+
+    fn receipt_event(&self, pid: &str, call: &ToolCall, args: &Value, out: &ExecOutcome, origin: &str) -> NewEvent {
+        NewEvent::new(
+            Some(pid),
+            "exec.receipt",
+            json!({"call_id": call.id, "tool": call.function.name, "args": args, "origin": origin,
+                   "exit_code": out.exit_code, "output_hash": out.output_hash,
+                   "output_preview": clip(&out.output, 2000),
+                   "pre_state": out.pre_state, "post_state": out.post_state,
+                   "sandbox": out.sandbox, "duration_ms": out.duration_ms, "verified": true}),
+        )
+    }
+
+    /// The gateway: every model-requested action passes through here.
+    async fn dispatch(&self, pid: &str, call: &ToolCall) -> Result<Flow> {
+        let p = kernel::get_process(&self.store, pid)?;
+        let name = call.function.name.as_str();
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(json!({}));
+        self.log(pid, format!("{name} {}", clip(&args.to_string(), 160)));
+        match name {
+            "finish" => return Ok(Flow::Finish(args["answer"].as_str().unwrap_or("").to_string())),
+            "recv" if p.has_tool("recv") && kernel::peek_message(&self.store, pid)?.is_none() => {
+                return Ok(Flow::Wait)
+            }
+            _ => {}
+        }
+        let intent = NewEvent::new(
+            Some(pid),
+            "exec.intent",
+            json!({"call_id": call.id, "tool": name, "args": args, "origin": "model"}),
+        );
+        let known = ["shell", "memory_search", "memory_write", "spawn", "send", "recv"].contains(&name);
+        let denial = if !known {
+            Some(format!("unknown tool '{name}'"))
+        } else if !p.has_tool(name) {
+            Some(format!("capability '{name}' is not held by this process"))
+        } else { p.exhausted(false).map(|dim| format!("budget exhausted: {dim}")) };
+        if let Some(reason) = denial {
+            let m = ChatMessage::tool(&call.id, format!("[denied] {reason}"));
+            self.store.commit(vec![
+                intent,
+                NewEvent::new(Some(pid), "exec.decision", json!({"call_id": call.id, "allowed": false, "reason": reason})),
+                Self::ctx(pid, &m),
+            ])?;
+            return Ok(Flow::Continue(m));
+        }
+        self.store.commit(vec![
+            intent,
+            NewEvent::new(Some(pid), "exec.decision", json!({"call_id": call.id, "allowed": true, "by": "capability"})),
+        ])?;
+        let out = self.execute(&p, name, &args).await?;
+        let receipt = self.receipt_event(pid, call, &args, &out, "model");
+        let m = ChatMessage::tool(&call.id, tool_text(&receipt.id, &out, None));
+        let render = out.render_memory;
+        let mut evs = vec![
+            NewEvent::new(
+                Some(pid),
+                "exec.finished",
+                json!({"call_id": call.id, "exit_code": out.exit_code, "duration_ms": out.duration_ms}),
+            ),
+            receipt,
+            Self::ctx(pid, &m),
+            NewEvent::new(Some(pid), "budget.charged", json!({"tool_calls": 1})),
+        ];
+        evs.extend(out.extra);
+        self.store.commit(evs)?;
+        if render {
+            memory::render(&self.store)?;
+        }
+        if matches!(name, "spawn" | "send") {
+            self.notify.notify_one();
+        }
+        Ok(Flow::Continue(m))
+    }
+
+    async fn execute(&self, p: &ProcessInfo, name: &str, args: &Value) -> Result<ExecOutcome> {
+        let pid = p.id.as_str();
+        Ok(match name {
+            "shell" => {
+                let pre = workspace_hash(&p.workspace);
+                let cmd = args["cmd"].as_str().unwrap_or("");
+                let r = gateway::run_shell(&p.workspace, cmd, args["timeout_s"].as_u64().unwrap_or(60)).await;
+                ExecOutcome {
+                    exit_code: r.exit_code,
+                    output: r.output,
+                    output_hash: r.output_hash,
+                    pre_state: pre,
+                    post_state: workspace_hash(&p.workspace),
+                    sandbox: r.sandbox,
+                    duration_ms: r.duration_ms,
+                    extra: vec![],
+                    render_memory: false,
+                }
+            }
+            "memory_search" => {
+                let pre = format!("mem:{}", memory::mem_rev(&self.store)?);
+                let hits = memory::search(
+                    &self.store,
+                    args["query"].as_str().unwrap_or(""),
+                    args["limit"].as_u64().unwrap_or(8).min(25) as usize,
+                )?;
+                let mut o = ExecOutcome::simple(0, memory::format_paragraphs(&hits));
+                o.pre_state = pre.clone();
+                o.post_state = pre;
+                o
+            }
+            "memory_write" => {
+                let req: WriteRequest = match serde_json::from_value(args.clone()) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(ExecOutcome::simple(2, format!("rejected: malformed arguments: {e}"))),
+                };
+                match memory::validate(&self.store, p, &req) {
+                    Err(errs) => ExecOutcome::simple(1, format!("rejected (nothing applied):\n- {}", errs.join("\n- "))),
+                    Ok(ops) => {
+                        let summary: Vec<String> = ops
+                            .iter()
+                            .map(|o| match o["op"].as_str() {
+                                Some("upsert") => format!(
+                                    "upsert {} v{} in {}",
+                                    o["paragraph"]["id"].as_str().unwrap_or(""),
+                                    o["paragraph"]["version"],
+                                    o["paragraph"]["doc_path"].as_str().unwrap_or("")
+                                ),
+                                Some("delete") => format!("delete {}", o["id"].as_str().unwrap_or("")),
+                                _ => "core updated".into(),
+                            })
+                            .collect();
+                        let mut o = ExecOutcome::simple(0, format!("committed:\n- {}", summary.join("\n- ")));
+                        o.extra.push(NewEvent::new(Some(pid), "memory.committed", json!({"ops": ops})));
+                        o.render_memory = true;
+                        o
+                    }
+                }
+            }
+            "spawn" => {
+                if p.usage.children >= p.budget.children {
+                    return Ok(ExecOutcome::simple(1, "rejected: child budget exhausted".into()));
+                }
+                let tools = kernel::value_to_tools(&args["tools"]);
+                let caps = match kernel::attenuate(&p.caps, tools.as_deref()) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(ExecOutcome::simple(1, format!("rejected: {e}"))),
+                };
+                let remaining = p.budget.llm_calls.saturating_sub(p.usage.llm_calls);
+                let llm_calls = args["llm_calls"].as_u64().unwrap_or(10).min(remaining / 2).max(1);
+                let budget = kernel::Budget {
+                    llm_calls,
+                    tool_calls: (p.budget.tool_calls.saturating_sub(p.usage.tool_calls) / 2).max(1),
+                    tokens: (p.budget.tokens / 2).max(1),
+                    children: p.budget.children.saturating_sub(p.usage.children + 1),
+                };
+                let spec = ProcSpec {
+                    objective: args["objective"].as_str().unwrap_or("").to_string(),
+                    model: args["model"].as_str().map(str::to_string).unwrap_or_else(|| p.model.clone()),
+                    workspace: p.workspace.clone(),
+                    caps,
+                    budget,
+                    parent: Some(pid.to_string()),
+                };
+                let (_, child, mut evs) = kernel::spawn_events(&spec);
+                evs.push(NewEvent::new(Some(pid), "budget.charged", json!({"children": 1})));
+                let mut o = ExecOutcome::simple(0, format!("spawned {child} (model {}, llm_calls {llm_calls})", spec.model));
+                o.extra = evs;
+                o
+            }
+            "send" => {
+                let to = args["to"].as_str().unwrap_or("");
+                match kernel::ipc_send_events(&self.store, pid, to, args["body"].as_str().unwrap_or("")) {
+                    Ok(evs) => {
+                        let mut o = ExecOutcome::simple(0, format!("sent to {to}"));
+                        o.extra = evs;
+                        o
+                    }
+                    Err(e) => ExecOutcome::simple(1, format!("rejected: {e}")),
+                }
+            }
+            "recv" => match kernel::peek_message(&self.store, pid)? {
+                Some((msg_id, from, body)) => {
+                    let mut o = ExecOutcome::simple(0, format!("message from {from}:\n{body}"));
+                    o.extra.push(NewEvent::new(Some(pid), "ipc.delivered", json!({"msg_id": msg_id})));
+                    o
+                }
+                None => ExecOutcome::simple(1, "no message".into()),
+            },
+            other => ExecOutcome::simple(127, format!("unknown tool {other}")),
+        })
+    }
+
+    fn wait(&self, pid: &str) -> Result<()> {
+        self.store.commit_one(state_event(pid, "waiting", Some("recv")))?;
+        // Close the lost-wakeup window: a message may have arrived meanwhile.
+        if kernel::peek_message(&self.store, pid)?.is_some() {
+            self.store.commit_one(state_event(pid, "ready", Some("message arrived")))?;
+            self.notify.notify_one();
+        }
+        self.log(pid, "waiting for a message");
+        Ok(())
+    }
+
+    fn finalize(&self, pid: &str, answer: &str) -> Result<()> {
+        let p = kernel::get_process(&self.store, pid)?;
+        let mut evs = vec![
+            NewEvent::new(
+                Some(pid),
+                "task.completed",
+                json!({"task_id": p.task_id, "status": "done", "result": answer}),
+            ),
+            state_event(pid, "done", None),
+        ];
+        if let Some(parent) = &p.parent_id {
+            evs.extend(kernel::ipc_send_events(&self.store, pid, parent, &format!("[child {pid} finished]\n{answer}"))?);
+        }
+        self.store.commit(evs)?;
+        let (_, family, _, _) = kernel::task_info(&self.store, &p.task_id)?;
+        if let Some(ev) = edg::mine(&self.store, pid, &family)? {
+            self.store.commit_one(ev)?;
+        }
+        self.log(pid, "done");
+        self.notify.notify_one();
+        Ok(())
+    }
+}
+
+fn tool_text(receipt_id: &str, out: &ExecOutcome, note: Option<&str>) -> String {
+    format!(
+        "[receipt {receipt_id}]{} exit={}\n{}",
+        note.map(|n| format!(" {n}")).unwrap_or_default(),
+        out.exit_code,
+        clip(&out.output, OUTPUT_CLIP)
+    )
+}
+
+fn meter(p: &ProcessInfo, turn: u32) -> String {
+    let u = &p.usage;
+    format!(
+        "[meter] turn {turn} | llm calls {}/{} | tool calls {}/{} (reused {}) | tokens {}/{} | cost ${:.4}",
+        u.llm_calls,
+        p.budget.llm_calls,
+        u.tool_calls,
+        p.budget.tool_calls,
+        u.reused_calls,
+        u.tokens_in + u.tokens_out,
+        p.budget.tokens,
+        u.cost_usd
+    )
+}
