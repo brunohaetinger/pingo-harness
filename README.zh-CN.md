@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="ACOS — 自主认知操作系统" width="600"/>
+  <img src="assets/logo.svg" alt="ACOS — 自主智能体运行时" width="600"/>
 </p>
 
 <p align="center">
@@ -9,6 +9,8 @@
 <p align="center">
   <em>面向自主 LLM 认知进程的持久化、事件溯源 Rust 运行时：<br/>模型决定如何解决问题；运行时负责记忆、安全隔离、度量，并避免为同一决策重复付费。</em>
 </p>
+
+> **命名说明：** ACOS 是品牌名称。它是一个借鉴操作系统抽象（进程、调度器、内存层次、能力、类系统调用的工具接口）的*智能体运行时*；运行在宿主操作系统的用户态之上，并不取代操作系统。
 
 ---
 

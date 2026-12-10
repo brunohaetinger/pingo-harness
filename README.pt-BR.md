@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="ACOS — Autonomous Cognitive Operating System" width="600"/>
+  <img src="assets/logo.svg" alt="ACOS — Autonomous Agent Runtime" width="600"/>
 </p>
 
 <p align="center">
@@ -9,6 +9,8 @@
 <p align="center">
   <em>Um runtime persistente em Rust, baseado em event sourcing, para processos cognitivos autônomos de LLMs:<br/>o modelo decide como resolver o problema; o runtime lembra, protege, mede e nunca paga duas vezes pela mesma decisão.</em>
 </p>
+
+> **Nomenclatura:** ACOS é um nome de marca. É um *runtime de agentes* que adota abstrações inspiradas em SO (processos, scheduler, hierarquia de memória, capabilities, interface de ferramentas tipo syscall); roda em user-space sobre o SO hospedeiro e não o substitui.
 
 ---
 

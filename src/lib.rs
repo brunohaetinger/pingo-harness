@@ -1,4 +1,4 @@
-//! ACOS prototype — Autonomous Cognitive Operating System.
+//! ACOS prototype — Autonomous Agent Runtime.
 //!
 //! See `docs/` for the research and architecture this implements.
 

@@ -88,7 +88,7 @@ flowchart TB
 ### Como as 7 camadas do briefing foram colapsadas
 - Camadas 4 (SoMem) e 5 (MAGMA) viraram **um** subsistema de conhecimento: documentos são a verdade; grafos são índices. Evita duas fontes de verdade concorrentes.
 - Camadas 6 (background) e 7 (auto-melhoria) compartilham o mesmo mecanismo: processos agendados com capabilities restritas cuja saída é sempre uma proposta.
-- A camada 3 (Cognitive OS) virou o kernel e é o único dono do estado de processos.
+- A camada 3 (Cognitive OS, no briefing original) virou o kernel do runtime e é o único dono do estado de processos.
 
 ## 3. Fluxo de dados
 
