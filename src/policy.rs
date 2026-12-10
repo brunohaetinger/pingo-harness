@@ -42,7 +42,23 @@ impl Default for Policy {
     fn default() -> Self {
         Policy {
             default_model: DEFAULT_MODEL.into(),
-            routes: vec![],
+            routes: vec![
+                Route {
+                    contains: vec![
+                        "typo".into(), "rename".into(), "slugify".into(), "count".into(),
+                        "summarize".into(), "list files".into(), "status".into(),
+                    ],
+                    model: "anthropic/claude-haiku-5.5".into(),
+                },
+                Route {
+                    contains: vec![
+                        "parser".into(), "compiler".into(), "migration".into(), "reconcile".into(),
+                        "performance".into(), "optimize".into(), "concurrency".into(), "deadlock".into(),
+                        "architecture".into(),
+                    ],
+                    model: "anthropic/claude-opus-5.5".into(),
+                },
+            ],
             bg_model: "anthropic/claude-haiku-5.5".into(),
             reuse_enabled: true,
             retrieval_limit: 6,

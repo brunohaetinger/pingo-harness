@@ -469,3 +469,139 @@ async fn sandbox_hides_files_outside_workspace_and_clears_env() {
     assert!(!r.output.contains("s3cret"), "{}", r.output);
     assert!(r.output.contains("env=[]"), "{}", r.output);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_tools_are_confined_to_workspace_and_reusable_across_workspaces() {
+    let e1 = env();
+    let e2 = env();
+    std::fs::write(e1.ws.join("app.py"), "x = 1\n").unwrap();
+    std::fs::write(e2.ws.join("app.py"), "x = 1\n").unwrap();
+    // Unrelated extra file in e2 should NOT invalidate file-level guard on app.py.
+    std::fs::write(e2.ws.join("unrelated.txt"), "noise").unwrap();
+    let store = Store::open(&e1.home).unwrap();
+
+    let model = Arc::new(MockProvider::new(|req| match script::tool_results(req).len() {
+        0 => script::call("read_file", json!({"path": "app.py"})),
+        1 => script::call("edit_file", json!({"path": "app.py", "old_str": "x = 1", "new_str": "x = 2"})),
+        _ => script::finish("updated app.py"),
+    }));
+    let rt = Runtime::new(store.clone(), model.clone());
+
+    // Run 1 in workspace 1: model runs 3 calls.
+    kernel::submit(&store, spec("bump x to 2", &e1.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(model.count(), 3);
+    assert_eq!(std::fs::read_to_string(e1.ws.join("app.py")).unwrap(), "x = 2\n");
+
+    // Run 2 in workspace 2 (different path, extra unrelated file, same app.py):
+    // file-level guards hold -> 0 LLM calls, file edited identically.
+    let p2 = kernel::submit(&store, spec("bump x to 2", &e2.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(model.count(), 3, "cross-workspace file-guarded EDG should skip all LLM calls");
+    assert_eq!(std::fs::read_to_string(e2.ws.join("app.py")).unwrap(), "x = 2\n");
+    assert_eq!(answer(&store, &p2), "updated app.py");
+
+    // Path traversal is rejected.
+    let (code, msg) = acos::gateway::run_read_file(&e1.ws, "../secret.txt", None, None);
+    assert_ne!(code, 0);
+    assert!(msg.contains("escapes workspace"), "{msg}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_file_guard_reuses_across_workspaces_with_unrelated_files() {
+    let e1 = env();
+    let e2 = env();
+    std::fs::write(e1.ws.join("calc.py"), "def f(): return 42\n").unwrap();
+    std::fs::write(e1.ws.join("repo1.conf"), "a=1\n").unwrap();
+    std::fs::write(e2.ws.join("calc.py"), "def f(): return 42\n").unwrap();
+    std::fs::write(e2.ws.join("repo2.conf"), "b=2\n").unwrap();
+    let store = Store::open(&e1.home).unwrap();
+
+    let model = Arc::new(MockProvider::new(|req| match script::tool_results(req).len() {
+        0 => script::call("shell", json!({"cmd": "python3 -c 'from calc import f; print(f())'"})),
+        _ => script::finish("42"),
+    }));
+    let rt = Runtime::new(store.clone(), model.clone());
+
+    kernel::submit(&store, spec("check calc", &e1.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(model.count(), 2);
+
+    // Workspace 2 has different unrelated file repo2.conf, but identical calc.py -> 0 LLM calls.
+    let p2 = kernel::submit(&store, spec("check calc", &e2.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(model.count(), 2, "file-scoped shell guard should reuse across workspaces");
+    assert_eq!(answer(&store, &p2), "42");
+
+    // Modifying calc.py invalidates the file-scoped shell guard.
+    std::fs::write(e2.ws.join("calc.py"), "def f(): return 99\n").unwrap();
+    kernel::submit(&store, spec("check calc", &e2.ws)).unwrap();
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(model.count(), 4, "modifying guarded file must trigger model");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_tools_recoverable_compaction_and_default_routing() {
+    let e = env();
+    let store = Store::open(&e.home).unwrap();
+
+    // 1. Default policy routes simple tasks to Haiku, hard tasks to Opus, general tasks to Sonnet.
+    let def = acos::policy::Policy::default();
+    assert!(def.model_for("Fix a typo in README").contains("haiku"));
+    assert!(def.model_for("Implement an arithmetic parser").contains("opus"));
+    assert!(def.model_for("Add a button to the form").contains("sonnet"));
+
+    // 2. On-demand tool loading: a plain coding task with empty memory gets only 4 tools
+    // (read_file, edit_file, shell, finish) — no unused memory/IPC schemas.
+    let p_plain = kernel::submit(&store, spec("fix bug in app.py", &e.ws)).unwrap();
+    let info_plain = kernel::get_process(&store, &p_plain).unwrap();
+    let names_plain: Vec<String> = acos::gateway::tool_definitions(&info_plain, Default::default())
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names_plain, vec!["read_file", "edit_file", "shell", "finish"]);
+
+    // When memory exists, memory_search is exposed; when pruned, read_receipt is exposed.
+    let names_ctx: Vec<String> = acos::gateway::tool_definitions(
+        &info_plain,
+        acos::gateway::ToolContext { has_memory: true, has_pruned: true },
+    )
+    .iter()
+    .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+    .collect();
+    assert!(names_ctx.contains(&"memory_search".to_string()));
+    assert!(names_ctx.contains(&"read_receipt".to_string()));
+
+    // 3. Prefix-cache-safe compaction: below threshold keeps verbatim; above threshold bookmarks
+    // older large receipts with read_receipt hint, and read_receipt recovers the output.
+    let big = format!("[receipt evt_123] exit=0\n{}", "x".repeat(2000));
+    let msgs = vec![
+        ChatMessage::tool("c0", big.clone()),
+        ChatMessage::tool("c1", "ok1"),
+        ChatMessage::tool("c2", "ok2"),
+        ChatMessage::tool("c3", "ok3"),
+        ChatMessage::tool("c4", "ok4"),
+    ];
+    let (unchanged, pruned_low) = acos::runtime::compact_for_llm(&msgs, 10_000);
+    assert!(!pruned_low);
+    assert_eq!(unchanged[0].content.as_deref(), Some(big.as_str()));
+    let (compacted, pruned_high) = acos::runtime::compact_for_llm(&msgs, 100);
+    assert!(pruned_high);
+    assert!(compacted[0].content.as_deref().unwrap().contains("read_receipt(event_id=\"evt_123\")"));
+
+    // End-to-end read_receipt recovery from the event log.
+    let model = Arc::new(MockProvider::new(|req| {
+        let rs = script::tool_results(req);
+        match rs.len() {
+            0 => script::call("shell", json!({"cmd": "echo sentinel_value_99"})),
+            1 => {
+                let evt = rs[0].split("[receipt ").nth(1).unwrap().split(']').next().unwrap();
+                script::call("read_receipt", json!({"event_id": evt}))
+            }
+            _ => script::finish(rs[1]),
+        }
+    }));
+    let pr = kernel::submit(&store, spec("run and recover receipt", &e.ws)).unwrap();
+    Runtime::new(store.clone(), model).run_until_idle().await.unwrap();
+    assert!(answer(&store, &pr).contains("sentinel_value_99"));
+}

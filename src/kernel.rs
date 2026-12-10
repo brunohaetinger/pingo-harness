@@ -25,6 +25,8 @@ impl CapSpec {
 pub fn default_caps() -> Vec<CapSpec> {
     vec![
         CapSpec::new("shell", "workspace"),
+        CapSpec::new("read_file", "workspace"),
+        CapSpec::new("edit_file", "workspace"),
         CapSpec::new("memory_search", "*"),
         CapSpec::new("memory_write", "topics/"),
         CapSpec::new("memory_write", "core"),
@@ -139,7 +141,7 @@ pub fn spawn_events(spec: &ProcSpec) -> (String, String, Vec<NewEvent>) {
             spec.parent.as_deref(),
             "task.created",
             json!({"task_id": task_id, "goal": spec.objective,
-                   "fingerprint": task_fingerprint(&spec.objective, &spec.workspace),
+                   "fingerprint": task_fingerprint(&spec.objective),
                    "workspace": ws, "requested_by": spec.parent.clone().unwrap_or("user".into())}),
         ),
         NewEvent::new(

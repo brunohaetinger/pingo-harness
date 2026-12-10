@@ -11,7 +11,7 @@ use crate::kernel::{self, state_event, ProcSpec, ProcessInfo};
 use crate::llm::{tool_call, ChatMessage, LlmProvider, LlmRequest, ToolCall};
 use crate::memory::{self, WriteRequest};
 use crate::store::{NewEvent, Store};
-use crate::util::{new_id, workspace_hash};
+use crate::util::{file_state, new_id, shell_state};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -19,18 +19,14 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-const OUTPUT_CLIP: usize = 16_000;
+const OUTPUT_CLIP: usize = 12_000;
 const BACKGROUND_SLOTS: usize = 1;
 
-pub const SYSTEM_PROMPT: &str = "You are a cognitive process running inside ACOS, a persistent runtime for autonomous agents. \
-You decide how to approach your objective; nothing about your workflow is prescribed. \
-Everything you do is recorded in an event log and survives restarts. \
-Tool results start with a receipt id like [receipt evt_...]; your objective message carries a [task evt_...] id. \
-Memory is shared with other processes and persists: search it before redoing work, and record durable, reusable findings \
-with memory_write (factual paragraphs must cite those evt ids as sources). \
-The shell is sandboxed: your workspace is writable, the rest of the filesystem is read-only, and there is no network. \
-A [meter] line shows your remaining budget; if it runs out you are suspended. \
-Call finish with your answer when the objective is met.";
+pub const SYSTEM_PROMPT: &str = "You are a cognitive process inside ACOS, a persistent runtime for autonomous agents. \
+You decide your own workflow; all actions are logged and survive restarts. \
+Use read_file and edit_file for workspace files, and shell (sandboxed: workspace RW, rest RO, no network) to run commands/tests. \
+Tool results carry [receipt evt_...] ids and your objective carries [task evt_...]; cite those ids in memory_write sources when saving durable findings. \
+A [meter] line shows remaining budget. Call finish when done.";
 
 enum Flow {
     Continue(ChatMessage),
@@ -217,14 +213,16 @@ impl Runtime {
                 ])?;
                 return Ok(());
             }
-            let mut messages = transcript.clone();
+            let (mut messages, has_pruned) = compact_for_llm(&transcript, COMPACT_THRESHOLD_CHARS);
             messages.push(ChatMessage::user(meter(&p, turn)));
             self.store.commit_one(NewEvent::new(
                 Some(pid),
                 "llm.request",
                 json!({"model": p.model, "provider": self.llm.name(), "messages": messages.len()}),
             ))?;
-            let req = LlmRequest { model: p.model.clone(), messages, tools: gateway::tool_definitions(&p) };
+            let has_memory = memory::mem_rev(&self.store).unwrap_or(0) > 0;
+            let tools = gateway::tool_definitions(&p, gateway::ToolContext { has_memory, has_pruned });
+            let req = LlmRequest { model: p.model.clone(), messages, tools };
             let resp = match self.llm.complete(req).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -273,14 +271,20 @@ impl Runtime {
         let recent = memory::recent(&self.store, 5)?;
         let limit = crate::policy::get(&self.store, &p.policy)?.retrieval_limit as usize;
         let related = crate::graph::retrieve(&self.store, &p.objective, None, limit)?;
-        let mut u = format!("[task {anchor}] Objective: {}\n\nYour process id: {}", p.objective, p.id);
+        let mut u = format!("[task {anchor}] Objective: {}\n\nProcess: {}", p.objective, p.id);
         if let Some(parent) = &p.parent_id {
-            u.push_str(&format!(" (child of {parent}; your final answer is sent to it)"));
+            u.push_str(&format!(" (child of {parent}; final answer is sent to it)"));
         }
         u.push_str(&format!("\nWorkspace: {}", p.workspace.display()));
-        u.push_str(&format!("\n\n## Core memory\n{}", if core.is_empty() { "(empty)".into() } else { core }));
-        u.push_str(&format!("\n\n## Recent memory\n{}", memory::format_paragraphs(&recent)));
-        u.push_str(&format!("\n\n## Memory related to the objective\n{}", related.render()));
+        if !core.is_empty() {
+            u.push_str(&format!("\n\n## Core memory\n{core}"));
+        }
+        if !recent.is_empty() {
+            u.push_str(&format!("\n\n## Recent memory\n{}", memory::format_paragraphs(&recent)));
+        }
+        if !related.hits.is_empty() {
+            u.push_str(&format!("\n\n## Memory related to the objective\n{}", related.render()));
+        }
         Ok(vec![ChatMessage::system(SYSTEM_PROMPT), ChatMessage::user(u)])
     }
 
@@ -303,7 +307,7 @@ impl Runtime {
             .filter_map(|e| e.payload["call_id"].as_str().map(str::to_string))
             .collect();
         for call in pending {
-            let idempotent = call.function.name == "memory_search";
+            let idempotent = matches!(call.function.name.as_str(), "memory_search" | "read_file");
             if intents.contains(&call.id) && !idempotent {
                 let m = ChatMessage::tool(
                     &call.id,
@@ -343,9 +347,10 @@ impl Runtime {
             "exec.reuse_attempt",
             json!({"family": family, "nodes": nodes.len()}),
         ))?;
+        let mut last_post_state = String::new();
         for node in nodes {
             let p = kernel::get_process(&self.store, pid)?;
-            let current = self.pre_state(&p, &node.tool)?;
+            let current = self.pre_state(&p, &node.tool, &node.args).await?;
             let reject = if !p.has_tool(&node.tool) {
                 Some("capability")
             } else if p.exhausted(false).is_some() {
@@ -421,14 +426,14 @@ impl Runtime {
                 self.log(pid, format!("reuse deviation at step {}; returning control to the model", node.step));
                 return Ok(false);
             }
+            last_post_state = out.post_state;
             self.log(pid, format!("reused step {} ({}) without inference", node.step, node.tool));
         }
         // Every recorded action was reproduced with identical outputs. If the
         // source run did nothing else and the workspace ends in the same state,
         // the final model request would be the same one: substitute its answer.
         let Some(fin) = edg::active_final(&self.store, &family)? else { return Ok(false) };
-        let p = kernel::get_process(&self.store, pid)?;
-        let post = workspace_hash(&p.workspace);
+        let post = last_post_state;
         if fin["after_nodes"].as_u64() != Some(n_nodes as u64) || fin["post_state"].as_str() != Some(post.as_str()) {
             self.store.commit_one(NewEvent::new(
                 Some(pid),
@@ -451,9 +456,21 @@ impl Runtime {
         Ok(true)
     }
 
-    fn pre_state(&self, p: &ProcessInfo, tool: &str) -> Result<String> {
+    async fn pre_state(&self, p: &ProcessInfo, tool: &str, args: &Value) -> Result<String> {
         Ok(match tool {
-            "shell" => workspace_hash(&p.workspace),
+            "shell" => {
+                let ws = p.workspace.clone();
+                let cmd = args["cmd"].as_str().unwrap_or("").to_string();
+                let reads = extract_reads(args);
+                tokio::task::spawn_blocking(move || shell_state(&ws, &cmd, &reads)).await.unwrap_or_default()
+            }
+            "read_file" | "edit_file" => {
+                let raw = args["path"].as_str().unwrap_or("");
+                match gateway::resolve_workspace_path(&p.workspace, raw) {
+                    Ok(path) => file_state(&path),
+                    Err(_) => "file:invalid".into(),
+                }
+            }
             "memory_search" => format!("mem:{}", memory::mem_rev(&self.store)?),
             _ => String::new(),
         })
@@ -489,11 +506,14 @@ impl Runtime {
             "exec.intent",
             json!({"call_id": call.id, "tool": name, "args": args, "origin": "model"}),
         );
-        let known = ["shell", "memory_search", "memory_write", "spawn", "send", "recv", "eval_stats", "propose_policy"]
-            .contains(&name);
+        let known = [
+            "shell", "read_file", "edit_file", "read_receipt", "memory_search", "memory_write",
+            "spawn", "send", "recv", "eval_stats", "propose_policy",
+        ]
+        .contains(&name);
         let denial = if !known {
             Some(format!("unknown tool '{name}'"))
-        } else if !p.has_tool(name) {
+        } else if name != "read_receipt" && !p.has_tool(name) {
             Some(format!("capability '{name}' is not held by this process"))
         } else { p.exhausted(false).map(|dim| format!("budget exhausted: {dim}")) };
         if let Some(reason) = denial {
@@ -538,19 +558,71 @@ impl Runtime {
         let pid = p.id.as_str();
         Ok(match name {
             "shell" => {
-                let pre = workspace_hash(&p.workspace);
-                let cmd = args["cmd"].as_str().unwrap_or("");
-                let r = gateway::run_shell(&p.workspace, cmd, args["timeout_s"].as_u64().unwrap_or(60)).await;
+                let ws = p.workspace.clone();
+                let cmd = args["cmd"].as_str().unwrap_or("").to_string();
+                let reads = extract_reads(args);
+                let pre = {
+                    let (ws, cmd, reads) = (ws.clone(), cmd.clone(), reads.clone());
+                    tokio::task::spawn_blocking(move || shell_state(&ws, &cmd, &reads)).await.unwrap_or_default()
+                };
+                let r = gateway::run_shell(&p.workspace, &cmd, args["timeout_s"].as_u64().unwrap_or(60)).await;
+                let post = tokio::task::spawn_blocking(move || shell_state(&ws, &cmd, &reads))
+                    .await
+                    .unwrap_or_default();
                 ExecOutcome {
                     exit_code: r.exit_code,
                     output: r.output,
                     output_hash: r.output_hash,
                     pre_state: pre,
-                    post_state: workspace_hash(&p.workspace),
+                    post_state: post,
                     sandbox: r.sandbox,
                     duration_ms: r.duration_ms,
                     extra: vec![],
                     render_memory: false,
+                }
+            }
+            "read_file" => {
+                let raw = args["path"].as_str().unwrap_or("");
+                let pre = match gateway::resolve_workspace_path(&p.workspace, raw) {
+                    Ok(path) => file_state(&path),
+                    Err(_) => "file:invalid".into(),
+                };
+                let start = args["start_line"].as_u64().map(|v| v as usize);
+                let end = args["end_line"].as_u64().map(|v| v as usize);
+                let (code, output) = gateway::run_read_file(&p.workspace, raw, start, end);
+                let mut o = ExecOutcome::simple(code, output);
+                o.pre_state = pre.clone();
+                o.post_state = pre;
+                o
+            }
+            "edit_file" => {
+                let raw = args["path"].as_str().unwrap_or("");
+                let pre = match gateway::resolve_workspace_path(&p.workspace, raw) {
+                    Ok(path) => file_state(&path),
+                    Err(_) => "file:invalid".into(),
+                };
+                let old_str = args["old_str"].as_str();
+                let new_str = args["new_str"].as_str().unwrap_or("");
+                let (code, output) = gateway::run_edit_file(&p.workspace, raw, old_str, new_str);
+                let post = match gateway::resolve_workspace_path(&p.workspace, raw) {
+                    Ok(path) => file_state(&path),
+                    Err(_) => "file:invalid".into(),
+                };
+                let mut o = ExecOutcome::simple(code, output);
+                o.pre_state = pre;
+                o.post_state = post;
+                o
+            }
+            "read_receipt" => {
+                let evt_id = args["event_id"].as_str().unwrap_or("").trim();
+                match self.store.events(Some(pid), Some("exec.receipt"))?.into_iter().find(|e| e.id == evt_id) {
+                    Some(ev) => {
+                        let tool = ev.payload["tool"].as_str().unwrap_or("");
+                        let code = ev.payload["exit_code"].as_i64().unwrap_or(0);
+                        let preview = ev.payload["output_preview"].as_str().unwrap_or("");
+                        ExecOutcome::simple(0, format!("[recovered {evt_id} ({tool}) exit={code}]\n{preview}"))
+                    }
+                    None => ExecOutcome::simple(1, format!("receipt '{evt_id}' not found for this process")),
                 }
             }
             "memory_search" => {
@@ -786,4 +858,65 @@ fn meter(p: &ProcessInfo, turn: u32) -> String {
         p.budget.tokens,
         u.cost_usd
     )
+}
+
+/// Prefix-cache-safe compaction threshold (~40k tokens). Below this threshold
+/// the transcript is sent verbatim so provider prefix caches are never
+/// invalidated mid-task (arXiv:2610.28577). Above it, older large tool results
+/// are replaced with deterministic receipt bookmarks recoverable via
+/// `read_receipt(event_id)` (arXiv:2612.12493).
+const COMPACT_THRESHOLD_CHARS: usize = 160_000;
+
+pub fn compact_for_llm(transcript: &[ChatMessage], threshold_chars: usize) -> (Vec<ChatMessage>, bool) {
+    const KEEP_RECENT_TOOLS: usize = 4;
+    const PRUNE_THRESHOLD: usize = 1200;
+    let total_chars: usize = transcript.iter().map(|m| m.content.as_deref().map_or(0, str::len)).sum();
+    if total_chars < threshold_chars {
+        return (transcript.to_vec(), false);
+    }
+    let tool_indices: Vec<usize> = transcript
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == "tool").then_some(i))
+        .collect();
+    let prune_before = if tool_indices.len() > KEEP_RECENT_TOOLS {
+        tool_indices[tool_indices.len() - KEEP_RECENT_TOOLS]
+    } else {
+        0
+    };
+    let mut pruned_any = false;
+    let out = transcript
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i < prune_before && m.role == "tool" {
+                if let Some(c) = &m.content {
+                    if c.len() > PRUNE_THRESHOLD {
+                        pruned_any = true;
+                        let first_line = c.lines().next().unwrap_or("");
+                        let evt_hint = first_line
+                            .strip_prefix("[receipt ")
+                            .and_then(|s| s.split(']').next())
+                            .map(|id| format!("; call read_receipt(event_id=\"{id}\") to recover"))
+                            .unwrap_or_default();
+                        let mut m2 = m.clone();
+                        m2.content = Some(format!(
+                            "{first_line}\n…[pruned {} bytes{evt_hint}]",
+                            c.len()
+                        ));
+                        return m2;
+                    }
+                }
+            }
+            m.clone()
+        })
+        .collect();
+    (out, pruned_any)
+}
+
+fn extract_reads(args: &Value) -> Vec<String> {
+    args["reads"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
 }
