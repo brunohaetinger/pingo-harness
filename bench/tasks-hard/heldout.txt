@@ -1,0 +1,3 @@
+# Tasks used only to gate policy proposals (`acos proposals evaluate --suite bench/tasks-hard`).
+slow-sessions
+todo-migration

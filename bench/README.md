@@ -14,7 +14,26 @@ First real run: [RESULTS-2026-12-09.md](RESULTS-2026-12-09.md). The adapters wer
 | `pagination-bug` | bug fix from a symptom report, no tests given | hidden tests over every page size; the CLI still works |
 | `rename-refactor` | multi-file rename | no `calc` left anywhere, no alias, tests and hidden checks pass |
 
-Each task is a folder `tasks/<name>/` with:
+### Hard suite (`tasks-hard/`)
+
+The first suite turned out too easy (every harness passed every run). `tasks-hard/` is meant to separate them:
+precise specs with many edge cases, hidden randomized checks, and traps that a plausible-but-careless solution hits.
+
+| Task | Kind | What the checker verifies |
+|---|---|---|
+| `expr-eval` | implement a parser from a spec | matches Python's own result (value *and* type) on 3,000 hidden random expressions plus fixed precedence/unary/`**` cases; 25 malformed inputs raise `ValueError`; no `eval`/`exec`/`compile`/`ast` |
+| `room-booking` | three bugs described only by symptoms | each bug is caught on its own (adjacency, unsorted bookings in `free_slots`, cancel by list index, reused ids), plus a randomized model check; the visible tests already pass on the buggy code |
+| `slow-sessions` | performance without changing output | byte-identical output to the original O(n²) code on hidden inputs (exact 30-minute gaps, ties, **mixed UTC offsets**, so sorting timestamps as text fails) and 200k events in under 3 s |
+| `ledger-reconcile` | messy data processing from a spec | exact JSON on the sample and 3 hidden generated datasets: BOM, European amounts, D/C signs, quoted thousands, ±2-day window with tie-breaks, error line numbers |
+| `todo-migration` | multi-file feature with backward compatibility | v1 files migrate on first save and are untouched by `list`; exact `list` order/format; `edit` partial updates; invalid input exits 2 without touching the file |
+
+Calibration (see [RESULTS-2026-12-09.md](RESULTS-2026-12-09.md)): with Sonnet 5.5 and Haiku 5.5 every harness
+still solved all five tasks once; the suite separates them on cost and time, not yet on pass rate.
+
+`heldout.txt` reserves `slow-sessions` and `todo-migration` for gating policy proposals. Run it with
+`bench/run.sh -S tasks-hard` and `bench/validate.sh tasks-hard`.
+
+Each task is a folder `tasks/<name>/` (or `tasks-hard/<name>/`) with:
 - `prompt.md`: the objective, given verbatim to every harness.
 - `setup/`: the starting workspace.
 - `check.sh`: exits 0 if the task is solved. It runs inside the workspace, and `$TASK_DIR` points at hidden files.
@@ -54,6 +73,7 @@ python3 bench/report.py bench/results/<stamp>/results.jsonl --by-task
 ```
 
 Options for `run.sh`:
+- `-S tasks|tasks-hard`: task suite (default `tasks`).
 - `-H acos,claude,omp`: harnesses to run.
 - `-t task1,task2`: subset of tasks.
 - `-n`: repetitions per task.

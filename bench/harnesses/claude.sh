@@ -7,9 +7,9 @@ args=(-p "$(cat "$PROMPT")" --output-format json --dangerously-skip-permissions
 if [ "${CLAUDE_VIA_OPENROUTER:-0}" = 1 ]; then
   # Same provider/billing as the other harnesses. --bare skips hooks, plugins and CLAUDE.md.
   ANTHROPIC_BASE_URL=https://openrouter.ai/api ANTHROPIC_AUTH_TOKEN="$OPENROUTER_API_KEY" ANTHROPIC_API_KEY="" \
-    claude "${args[@]}" --bare --model "$CLAUDE_OPENROUTER_MODEL" >"$OUT/raw.json" 2>"$OUT/stderr.log"
+    claude "${args[@]}" --bare --model "$CLAUDE_OPENROUTER_MODEL" </dev/null >"$OUT/raw.json" 2>"$OUT/stderr.log"
 else
-  claude "${args[@]}" --model "$CLAUDE_MODEL" >"$OUT/raw.json" 2>"$OUT/stderr.log"
+  claude "${args[@]}" --model "$CLAUDE_MODEL" </dev/null >"$OUT/raw.json" 2>"$OUT/stderr.log"
 fi
 rc=$?
 # num_turns counts agent turns, which is close to (not exactly) the number of model calls.
