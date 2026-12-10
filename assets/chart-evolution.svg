@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 380" width="900" height="380" role="img" aria-label="ACOS Optimization Evolution on tasks-hard (Sonnet 5.5)">
+  <rect width="900" height="380" rx="14" fill="#0f172a"/>
+  <text x="32" y="40" font-family="ui-sans-serif, system-ui, sans-serif" font-size="19" font-weight="700" fill="#f8fafc">ACOS Optimization Journey — tasks-hard (Sonnet 5.5, 5 tasks, fresh mode)</text>
+  <text x="32" y="62" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">From baseline shell-only prototype to file-scoped tools, 4-tool on-demand surface, and prefix-cache-safe compaction</text>
+
+  <!-- Legend -->
+  <g transform="translate(32, 82)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#cbd5e1">
+    <rect x="0" y="0" width="12" height="12" rx="2" fill="#ef4444"/><text x="18" y="10">ACOS v0 (Baseline, 80% pass)</text>
+    <rect x="215" y="0" width="12" height="12" rx="2" fill="#f59e0b"/><text x="233" y="10">ACOS v1 (+File Tools, 100%)</text>
+    <rect x="425" y="0" width="12" height="12" rx="2" fill="#38bdf8"/><text x="443" y="10">ACOS v2 (+On-Demand &amp; Cache-Safe, 100%)</text>
+    <rect x="715" y="0" width="12" height="12" rx="2" fill="#a855f7"/><text x="733" y="10">Claude Code --bare</text>
+  </g>
+
+  <!-- Panel 1: Total Input Tokens (k) -->
+  <g transform="translate(32, 122)">
+    <text x="0" y="0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#e2e8f0">Total Input Tokens (lower is better)</text>
+    <line x1="0" y1="14" x2="260" y2="14" stroke="#334155" stroke-width="1"/>
+    <!-- scale: max 140k => 200px -->
+    <g transform="translate(0, 32)" font-family="ui-monospace, monospace" font-size="12" fill="#cbd5e1">
+      <text x="0" y="14">v0</text>
+      <rect x="34" y="2" width="177" height="18" rx="4" fill="#ef4444"/>
+      <text x="218" y="15" fill="#f8fafc">124.2k</text>
+
+      <text x="0" y="46">v1</text>
+      <rect x="34" y="34" width="178" height="18" rx="4" fill="#f59e0b"/>
+      <text x="218" y="47" fill="#f8fafc">124.6k</text>
+
+      <text x="0" y="78">v2</text>
+      <rect x="34" y="66" width="104" height="18" rx="4" fill="#38bdf8"/>
+      <text x="145" y="79" fill="#38bdf8" font-weight="700">72.7k (-42%)</text>
+
+      <text x="0" y="110">CC</text>
+      <rect x="34" y="98" width="87" height="18" rx="4" fill="#a855f7"/>
+      <text x="128" y="111" fill="#f8fafc">60.8k</text>
+    </g>
+    <text x="0" y="182" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">Median tok_in: ACOS v2 9.7k &lt; Claude 10.8k</text>
+  </g>
+
+  <!-- Panel 2: Median Cost per Task (USD) -->
+  <g transform="translate(330, 122)">
+    <text x="0" y="0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#e2e8f0">Median Cost / Task (lower is better)</text>
+    <line x1="0" y1="14" x2="255" y2="14" stroke="#334155" stroke-width="1"/>
+    <!-- scale: max $0.07 => 195px -->
+    <g transform="translate(0, 32)" font-family="ui-monospace, monospace" font-size="12" fill="#cbd5e1">
+      <text x="0" y="14">v0</text>
+      <rect x="34" y="2" width="168" height="18" rx="4" fill="#ef4444"/>
+      <text x="208" y="15" fill="#f8fafc">$0.0604</text>
+
+      <text x="0" y="46">v1</text>
+      <rect x="34" y="34" width="123" height="18" rx="4" fill="#f59e0b"/>
+      <text x="163" y="47" fill="#f8fafc">$0.0442</text>
+
+      <text x="0" y="78">v2</text>
+      <rect x="34" y="66" width="109" height="18" rx="4" fill="#38bdf8"/>
+      <text x="149" y="79" fill="#38bdf8" font-weight="700">$0.0391 (-35%)</text>
+
+      <text x="0" y="110">CC</text>
+      <rect x="34" y="98" width="74" height="18" rx="4" fill="#a855f7"/>
+      <text x="114" y="111" fill="#f8fafc">$0.0264*</text>
+    </g>
+    <text x="0" y="182" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">*Claude reports list price; ACOS reports OpenRouter</text>
+  </g>
+
+  <!-- Panel 3: Median Wall Time (s) -->
+  <g transform="translate(624, 122)">
+    <text x="0" y="0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600" fill="#e2e8f0">Median Wall Time (lower is better)</text>
+    <line x1="0" y1="14" x2="244" y2="14" stroke="#334155" stroke-width="1"/>
+    <!-- scale: max 35s => 185px -->
+    <g transform="translate(0, 32)" font-family="ui-monospace, monospace" font-size="12" fill="#cbd5e1">
+      <text x="0" y="14">v0</text>
+      <rect x="34" y="2" width="157" height="18" rx="4" fill="#ef4444"/>
+      <text x="197" y="15" fill="#f8fafc">29.7s</text>
+
+      <text x="0" y="46">v1</text>
+      <rect x="34" y="34" width="113" height="18" rx="4" fill="#f59e0b"/>
+      <text x="153" y="47" fill="#f8fafc">21.3s</text>
+
+      <text x="0" y="78">v2</text>
+      <rect x="34" y="66" width="109" height="18" rx="4" fill="#38bdf8"/>
+      <text x="149" y="79" fill="#38bdf8" font-weight="700">20.7s (-30%)</text>
+
+      <text x="0" y="110">CC</text>
+      <rect x="34" y="98" width="79" height="18" rx="4" fill="#a855f7"/>
+      <text x="119" y="111" fill="#f8fafc">15.0s</text>
+    </g>
+    <text x="0" y="182" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">Pass rate rose from 80% (v0) to 100% (v1 &amp; v2)</text>
+  </g>
+
+  <!-- Footer callout -->
+  <rect x="32" y="326" width="836" height="34" rx="8" fill="#1e293b"/>
+  <text x="48" y="348" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#e2e8f0">Key takeaway: Cutting unused tool schemas (7 → 4) and preserving prefix cache dropped ACOS input tokens by 42% while keeping bwrap sandbox &amp; full audit log.</text>
+</svg>

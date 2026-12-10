@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 410" width="900" height="410" role="img" aria-label="ACOS vs Claude Code across Regimes: Auto-Routing, Opus 5.5, Cross-Workspace EDG Reuse, Multi-Session Memory">
+  <rect width="900" height="410" rx="14" fill="#0f172a"/>
+  <text x="32" y="40" font-family="ui-sans-serif, system-ui, sans-serif" font-size="19" font-weight="700" fill="#f8fafc">ACOS vs Claude Code (--bare) Across 4 Operating Regimes</text>
+  <text x="32" y="62" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Where ACOS wins: Smart Auto-Routing, Frontier Models (Opus 5.5), Cross-Workspace EDG Reuse, and Multi-Session Memory</text>
+
+  <!-- Legend -->
+  <g transform="translate(32, 80)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">
+    <rect x="0" y="0" width="14" height="12" rx="3" fill="#38bdf8"/><text x="20" y="11" font-weight="600" fill="#f8fafc">ACOS</text>
+    <rect x="85" y="0" width="14" height="12" rx="3" fill="#a855f7"/><text x="105" y="11" font-weight="600" fill="#f8fafc">Claude Code (--bare)</text>
+  </g>
+
+  <!-- Card 1: Auto-Routing on tasks (6 tasks) -->
+  <g transform="translate(32, 112)">
+    <rect width="410" height="128" rx="10" fill="#1e293b"/>
+    <text x="16" y="26" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#f8fafc">1. Smart Routing (--model auto) · 6 tasks</text>
+    <text x="16" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">Haiku for simple tasks, Sonnet default · 100% pass for both</text>
+    <g transform="translate(16, 62)" font-family="ui-monospace, monospace" font-size="12">
+      <text x="0" y="14" fill="#38bdf8">ACOS</text>
+      <rect x="64" y="2" width="185" height="18" rx="4" fill="#38bdf8"/>
+      <text x="257" y="15" fill="#38bdf8" font-weight="700">$0.0390 (-19%) · 39.0s</text>
+
+      <text x="0" y="42" fill="#c084fc">Claude</text>
+      <rect x="64" y="30" width="230" height="18" rx="4" fill="#a855f7"/>
+      <text x="302" y="43" fill="#e2e8f0">$0.0484 · 41.9s</text>
+    </g>
+  </g>
+
+  <!-- Card 2: Frontier Model (Opus 5.5) on tasks-hard -->
+  <g transform="translate(458, 112)">
+    <rect width="410" height="128" rx="10" fill="#1e293b"/>
+    <text x="16" y="26" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#f8fafc">2. Frontier Model (Opus 5.5) · tasks-hard</text>
+    <text x="16" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">ACOS wins/ties 3 of 5 tasks (room-booking, ledger, todo) · 5/5 pass</text>
+    <g transform="translate(16, 62)" font-family="ui-monospace, monospace" font-size="12">
+      <text x="0" y="14" fill="#38bdf8">ACOS</text>
+      <rect x="64" y="2" width="205" height="18" rx="4" fill="#38bdf8"/>
+      <text x="277" y="15" fill="#e2e8f0">$0.1127 med · 43.4s</text>
+
+      <text x="0" y="42" fill="#c084fc">Claude</text>
+      <rect x="64" y="30" width="183" height="18" rx="4" fill="#a855f7"/>
+      <text x="255" y="43" fill="#e2e8f0">$0.1007 med · 37.8s</text>
+    </g>
+  </g>
+
+  <!-- Card 3: Cross-Workspace File-Guarded EDG Reuse -->
+  <g transform="translate(32, 256)">
+    <rect width="410" height="132" rx="10" fill="#1e293b"/>
+    <text x="16" y="26" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#f8fafc">3. Cross-Workspace EDG Reuse (3 distinct repos)</text>
+    <text x="16" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">Repos 2 &amp; 3 run with 0 LLM calls in 70ms · 2.4x cheaper overall</text>
+    <g transform="translate(16, 64)" font-family="ui-monospace, monospace" font-size="12">
+      <text x="0" y="14" fill="#38bdf8">ACOS</text>
+      <rect x="64" y="2" width="96" height="18" rx="4" fill="#38bdf8"/>
+      <text x="168" y="15" fill="#38bdf8" font-weight="700">$0.0027/task · 0.07s med</text>
+
+      <text x="0" y="44" fill="#c084fc">Claude</text>
+      <rect x="64" y="32" width="228" height="18" rx="4" fill="#a855f7"/>
+      <text x="300" y="45" fill="#e2e8f0">$0.0064/task · 5.3s</text>
+    </g>
+  </g>
+
+  <!-- Card 4: Multi-Session Persistent Memory -->
+  <g transform="translate(458, 256)">
+    <rect width="410" height="132" rx="10" fill="#1e293b"/>
+    <text x="16" y="26" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#f8fafc">4. Multi-Session Memory Recall (SoMem + MAGMA)</text>
+    <text x="16" y="44" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#94a3b8">Session 2 in brand-new workspace recalls facts from Session 1</text>
+    <g transform="translate(16, 64)" font-family="ui-monospace, monospace" font-size="12">
+      <text x="0" y="14" fill="#38bdf8">ACOS</text>
+      <rect x="64" y="2" width="220" height="18" rx="4" fill="#22c55e"/>
+      <text x="292" y="15" fill="#4ade80" font-weight="700">100% PASS · 2.9s</text>
+
+      <text x="0" y="44" fill="#c084fc">Claude</text>
+      <rect x="64" y="32" width="16" height="18" rx="4" fill="#ef4444"/>
+      <text x="88" y="45" fill="#f87171" font-weight="700">0% FAIL (stateless) · 5.7s</text>
+    </g>
+  </g>
+</svg>
